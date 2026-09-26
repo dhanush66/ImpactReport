@@ -1145,10 +1145,12 @@ public class ReflectionResolver implements BoundaryResolver {
     private String scanBodyForTable(MethodDeclaration decl) {
         for (MethodCallExpr call : decl.findAll(MethodCallExpr.class)) {
             String table = tableOf(call);
+            table = literalOf(call.getArgument(TABLE_ARG_INDEX));
             if (table != null) return table;
         }
         for (ObjectCreationExpr oce : decl.findAll(ObjectCreationExpr.class)) {
             String table = tableOf(oce);
+            table = literalOf(oce.getArgument(TABLE_ARG_INDEX));
             if (table != null) return table;
         }
         return null;
