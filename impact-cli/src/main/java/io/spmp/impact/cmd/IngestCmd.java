@@ -295,6 +295,11 @@ public class IngestCmd implements Callable<Integer> {
             // via --unified-symbols. For single-repo (no --dep) both modes behave the same,
             // so we keep the more-accurate unified mode in that case.
             boolean useUnified = unifiedSymbols || rootsByRepoId.size() == 1;
+            // Must precede the constructor: it derives the type-solver roots, which are
+            // filtered by these fragments.
+            java.util.List<String> excludes = excludePathsFromConfig();
+            if (!excludes.isEmpty()) System.out.println("[ingest] excluded paths: " + excludes);
+            JavaProjectParser.setExcludedPathFragments(excludes);
             JavaProjectParser parser = new JavaProjectParser(rootsByRepoId, useUnified);
             if (!useUnified) {
                 System.out.println("[ingest] symbol-solver mode: isolated per-repo (use --unified-symbols to override)");
@@ -764,6 +769,31 @@ public class IngestCmd implements Callable<Integer> {
     // Parsed separately by SchedulerResolver for ONLY its <BackgroundTaskDetails> tags.
     private Path delayedTaskCategoryXmlFromConfig() {
         return pathFromConfig("DelayedTaskCategory", "delayedTaskCategoryXmlFromConfig");
+    }
+
+    /**
+     * Comma-separated path fragments from {@code ExcludePaths} in {@code config.properties}.
+     * Kept as fragments rather than resolved paths: they are substring-matched against every
+     * candidate file, so they filter the type-solver roots and the file listing alike.
+     */
+    private java.util.List<String> excludePathsFromConfig() {
+        Path configFile = Path.of("config.properties").toAbsolutePath();
+        if (!Files.isRegularFile(configFile)) return java.util.List.of();
+        try (Stream<String> lines = Files.lines(configFile)) {
+            Optional<String> match = lines.map(String::trim)
+                .filter(line -> line.startsWith("ExcludePaths="))
+                .findFirst();
+            if (match.isEmpty()) return java.util.List.of();
+            String value = match.get().split("=", 2)[1].trim();
+            java.util.List<String> out = new ArrayList<>();
+            for (String part : value.split(",")) {
+                if (!part.trim().isEmpty()) out.add(part.trim());
+            }
+            return out;
+        } catch (java.io.IOException e) {
+            System.err.println("[ingest] failed to read " + configFile + ": " + e.getMessage());
+            return java.util.List.of();
+        }
     }
 
     /**

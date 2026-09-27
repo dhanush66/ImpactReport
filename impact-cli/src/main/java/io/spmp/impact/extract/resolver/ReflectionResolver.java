@@ -986,7 +986,12 @@ public class ReflectionResolver implements BoundaryResolver {
                     current = mc.getScope().orElse(null);
                     continue;
                 }
-                if (seenMethods.add(mc.getNameAsString())) {
+                // Keyed on the receiver as well as the name: two receivers calling the same
+                // simple name are different methods, and a name-only key made the second one
+                // a silent no-op — RequesterHandler.getDetails(..) would suppress
+                // someOtherHandler.getDetails(..) for the rest of the trace.
+                String scopeKey = mc.getScope().map(Expression::toString).orElse("");
+                if (seenMethods.add(scopeKey + "#" + mc.getNameAsString())) {
                     // 2. Look inside the callee — this is what finds the table when the query
                     //    lives in a helper (getTechnicianListenerDetails) rather than inline.
                     MethodDeclaration callee = declarationOf(mc, classScope);
@@ -1145,15 +1150,26 @@ public class ReflectionResolver implements BoundaryResolver {
     private String scanBodyForTable(MethodDeclaration decl) {
         for (MethodCallExpr call : decl.findAll(MethodCallExpr.class)) {
             String table = tableOf(call);
-            table = literalOf(call.getArgument(TABLE_ARG_INDEX));
+            if (table == null) table = literalTableArg(call.getArguments());
             if (table != null) return table;
         }
         for (ObjectCreationExpr oce : decl.findAll(ObjectCreationExpr.class)) {
             String table = tableOf(oce);
-            table = literalOf(oce.getArgument(TABLE_ARG_INDEX));
+            if (table == null) table = literalTableArg(oce.getArguments());
             if (table != null) return table;
         }
         return null;
+    }
+
+    /**
+     * The literal at {@link #TABLE_ARG_INDEX}, or null when the call has no such argument.
+     * {@code findAll} visits every call in the body including no-arg ones, so the bounds
+     * check is load-bearing: an unguarded {@code getArgument} throws out of visitMethod and
+     * CoreExtractor's per-file catch then discards the entire file.
+     */
+    private static String literalTableArg(List<Expression> args) {
+        if (args.size() <= TABLE_ARG_INDEX) return null;
+        return literalOf(args.get(TABLE_ARG_INDEX));
     }
 
 

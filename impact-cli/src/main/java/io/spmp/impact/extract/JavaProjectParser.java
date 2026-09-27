@@ -56,6 +56,14 @@ public class JavaProjectParser {
      * call sites that don't know the source repo (e.g. analyze-side hunk resolution).
      */
     private JavaParser sharedParser;
+    /**
+     * Package roots handed to the SymbolSolver — deliberately NOT {@link #rootsByRepoId}.
+     * {@link #listJavaFilesByRepo()} walks its roots recursively, so it wants one top dir
+     * per repo; {@link JavaParserTypeSolver} does the opposite, mapping an FQN straight to
+     * {@code <root>/com/foo/Bar.java} without ever scanning. Handing it a repo top makes
+     * every cross-file lookup miss. Derived by {@link #detectPackageRoots(Collection)}.
+     */
+    private final java.util.List<Path> typeSolverRoots;
     /** True if a single combined SymbolSolver covers all roots; false for per-repo isolation. */
     private final boolean useUnifiedSymbols;
     /**
@@ -153,17 +161,27 @@ public class JavaProjectParser {
         this.sourceRoot = normalised.values().iterator().next().get(0);   // primary repo's first root
         this.useUnifiedSymbols = useUnifiedSymbols;
 
+        java.util.List<Path> flat = new java.util.ArrayList<>();
+        for (var paths : normalised.values()) flat.addAll(paths);
+        java.util.List<Path> detected = detectPackageRoots(flat);
+        // Nothing detected means no parsable .java under the roots; keep the originals so
+        // the solver still covers the JDK + jars rather than being handed an empty set.
+        this.typeSolverRoots = java.util.List.copyOf(detected.isEmpty() ? flat : detected);
+        for (Path r : this.typeSolverRoots) {
+            System.out.println("[JavaProjectParser] type-solver root: " + r);
+        }
+
+        // Every parser gets the same full root set in both modes. Per-repo isolation used to
+        // pass only that repo's paths, but buildParser memoises ONE static CombinedTypeSolver
+        // for the JVM — so the first repo's subset silently became every other repo's solver
+        // too. Passing the complete set makes that shared instance correct by construction.
         if (useUnifiedSymbols) {
-            // Flatten every path from every repo into one SymbolSolver
-            java.util.List<Path> flat = new java.util.ArrayList<>();
-            for (var paths : normalised.values()) flat.addAll(paths);
-            this.sharedParser = buildParser(flat, this.sourceRoot);
+            this.sharedParser = buildParser(this.typeSolverRoots, this.sourceRoot);
             this.parsersByRepoId = java.util.Map.of();
         } else {
-            // Isolated: one parser per repo, whose SymbolSolver covers ALL paths of that repo.
             java.util.Map<String, JavaParser> map = new java.util.HashMap<>();
             for (var e : normalised.entrySet()) {
-                map.put(e.getKey(), buildParser(e.getValue(), e.getValue().get(0)));
+                map.put(e.getKey(), buildParser(this.typeSolverRoots, e.getValue().get(0)));
             }
             this.parsersByRepoId = java.util.Collections.unmodifiableMap(map);
             // Shared parser falls back to the primary repo's parser for analyze-side hunk resolution.
@@ -213,6 +231,36 @@ public class JavaProjectParser {
             .setAttributeComments(false);
         return new JavaParser(cfg);
     }
+    /**
+     * Path fragments skipped by both file listing and the SymbolSolver, from
+     * {@code config.properties}' {@code ExcludePaths}. Process-wide because the solver it
+     * feeds ({@link #sharedTypeSolver}) is too, and because it must be set before the first
+     * parser is constructed — {@link #detectPackageRoots} runs inside that constructor.
+     */
+    private static volatile List<String> excludedPathFragments = List.of();
+
+    /** Set the excluded fragments. Call before constructing a JavaProjectParser. */
+    public static void setExcludedPathFragments(Collection<String> fragments) {
+        List<String> normalised = new ArrayList<>();
+        for (String f : fragments == null ? List.<String>of() : fragments) {
+            if (f == null) continue;
+            String t = f.trim().replace('\\', '/').replaceAll("^/+", "").replaceAll("/+$", "");
+            if (!t.isEmpty()) normalised.add(t.toLowerCase());
+        }
+        excludedPathFragments = List.copyOf(normalised);
+    }
+
+    /** True when {@code p} sits under any excluded fragment. */
+    private static boolean isExcluded(Path p) {
+        List<String> fragments = excludedPathFragments;
+        if (fragments.isEmpty() || p == null) return false;
+        String s = p.toAbsolutePath().normalize().toString().replace('\\', '/').toLowerCase();
+        for (String f : fragments) {
+            if (s.contains(f)) return true;
+        }
+        return false;
+    }
+
     public static volatile CombinedTypeSolver sharedTypeSolver;
     /** Build a JavaParser whose SymbolSolver covers {@code roots}, tuned for low memory. */
     private static JavaParser buildParser(Collection<Path> roots, Path primaryForSiblingHeuristic) {
@@ -255,12 +303,16 @@ public class JavaProjectParser {
                         }
                     }
                     //For jar files
-                    for (Path jar : discoverJarDependencies(roots)) {
-                        try { typeSolver.add(new JarTypeSolver(jar)); }
+                    int jarsLoaded = 0;
+                    List<Path> jars = discoverJarDependencies(roots);
+                    for (Path jar : jars) {
+                        try { typeSolver.add(new JarTypeSolver(jar)); jarsLoaded++; }
                         catch (Exception e) {
                             System.err.println("[jar-solver-skip] " + jar + " : " + e.getMessage());
                         }
                     }
+                    System.out.println("[JavaProjectParser] type solver: " + roots.size()
+                        + " source root(s), " + jarsLoaded + "/" + jars.size() + " jar(s)");
                     sharedTypeSolver = typeSolver;
                 }
             }
@@ -276,8 +328,119 @@ public class JavaProjectParser {
         return new JavaParser(cfg);
     }
 
+    /**
+     * Real package roots under {@code topRoots}, found by reading each file's {@code package}
+     * declaration and stripping those segments off its directory:
+     * {@code <top>/source/java_source/server/com/adventnet/Foo.java} declaring
+     * {@code package com.adventnet;} yields {@code <top>/source/java_source/server}.
+     *
+     * <p>Needed because {@link JavaParserTypeSolver} resolves by path convention and never
+     * walks the tree — given a repo top it looks for {@code <top>/com/adventnet/Foo.java},
+     * misses, and every cross-file {@code resolve()} fails. Hardcoded candidate paths were
+     * tried before and missed real layouts (ADMP alone has {@code server}, {@code service},
+     * {@code startup} and {@code web/adsm/src}); reading the package is exact instead.
+     *
+     * <p>One representative file per directory is read — files in a directory share a package
+     * by convention, so this costs a few hundred small reads rather than one per source file.
+     */
+    public static List<Path> detectPackageRoots(Collection<Path> topRoots) {
+        LinkedHashSet<Path> roots = new LinkedHashSet<>();
+        LinkedHashSet<Path> scanned = new LinkedHashSet<>();
+        for (Path given : topRoots == null ? List.<Path>of() : topRoots) {
+            if (given == null || !Files.isDirectory(given)) continue;
+            // Scan from the repo top, not from the path handed in. ADMP is normally ingested
+            // with --src <repo>/source/java_source, but plenty of referenced classes live
+            // outside it: web/adsm/src (CommitNTFSPermission), build/patch/src
+            // (ADMPDefaultPatchValidator). Scanning only the given path leaves those
+            // unresolvable no matter how the roots are derived.
+            Path top = repoTopOf(given);
+            if (!scanned.add(top)) continue;   // several roots under one repo: walk it once
+            java.util.LinkedHashMap<Path, Path> oneFilePerDir = new java.util.LinkedHashMap<>();
+            try (Stream<Path> stream = Files.walk(top)) {
+                stream.filter(Files::isRegularFile)
+                      .filter(p -> p.toString().endsWith(".java"))
+                      .filter(p -> !isExcluded(p))
+                      .forEach(p -> oneFilePerDir.putIfAbsent(p.getParent(), p));
+            } catch (IOException ignored) {}
+            for (var e : oneFilePerDir.entrySet()) {
+                Path root = packageRootOf(e.getKey(), readPackageName(e.getValue()));
+                if (root != null) roots.add(root.toAbsolutePath().normalize());
+            }
+        }
+        return new ArrayList<>(roots);
+    }
+
+    /**
+     * Climb to the directory that looks like the repo top — one holding {@code source/} or
+     * {@code product_package/} — giving up after 4 levels and returning the original.
+     * Mirrors {@code IngestCmd.inferRepoRoot}, which applies the same rule when handing
+     * resolvers their whole-repo walk scope.
+     */
+    private static Path repoTopOf(Path javaOrSrcRoot) {
+        Path probe = javaOrSrcRoot.toAbsolutePath().normalize();
+        for (int i = 0; i < 4 && probe != null; i++) {
+            if (Files.isDirectory(probe.resolve("source"))
+                || Files.isDirectory(probe.resolve("product_package"))) {
+                return probe;
+            }
+            probe = probe.getParent();
+        }
+        return javaOrSrcRoot.toAbsolutePath().normalize();
+    }
+
+    /**
+     * {@code dir} with {@code pkg}'s segments stripped off the end, or null when the directory
+     * layout doesn't mirror the package (generated sources, misfiled files) — such a file is
+     * unreachable by path lookup anyway, so it must not contribute a bogus root.
+     */
+    private static Path packageRootOf(Path dir, String pkg) {
+        if (dir == null || pkg == null) return null;
+        if (pkg.isEmpty()) return dir;                       // default package: dir IS the root
+        Path root = dir;
+        String[] parts = pkg.split("\\.");
+        for (int i = parts.length - 1; i >= 0; i--) {
+            if (root == null || root.getFileName() == null) return null;
+            if (!root.getFileName().toString().equals(parts[i])) return null;
+            root = root.getParent();
+        }
+        return root;
+    }
+
+    /** Package name of a source file, "" for the default package, null when unreadable. */
+    private static String readPackageName(Path javaFile) {
+        // ISO-8859-1 maps every byte, so a file with odd encoding yields garbage rather than
+        // throwing MalformedInputException. The package line is ASCII either way.
+        try (var reader = Files.newBufferedReader(javaFile, StandardCharsets.ISO_8859_1)) {
+            String line;
+            boolean inBlockComment = false;
+            while ((line = reader.readLine()) != null) {
+                String t = line.trim();
+                if (inBlockComment) {
+                    int end = t.indexOf("*/");
+                    if (end < 0) continue;
+                    t = t.substring(end + 2).trim();
+                    inBlockComment = false;
+                }
+                if (t.isEmpty() || t.startsWith("//")) continue;
+                if (t.startsWith("/*")) {
+                    if (!t.contains("*/")) inBlockComment = true;
+                    continue;
+                }
+                if (t.startsWith("@")) continue;             // package-info.java annotations
+                if (t.startsWith("package") && t.length() > 7
+                    && Character.isWhitespace(t.charAt(7))) {
+                    int semi = t.indexOf(';');
+                    return semi > 0 ? t.substring(7, semi).trim() : null;
+                }
+                return "";                                   // first real token isn't `package`
+            }
+        } catch (IOException ignored) {}
+        return null;
+    }
+
     private static List<Path> discoverJarDependencies(Collection<Path> sourceRoots) {
         LinkedHashSet<Path> jars = new LinkedHashSet<>();
+        LinkedHashSet<Path> scannedRepos = new LinkedHashSet<>();
         for (Path sourceRoot : sourceRoots == null ? List.<Path>of() : sourceRoots) {
             if (sourceRoot == null) continue;
             Path probe = sourceRoot.toAbsolutePath().normalize();
@@ -285,6 +448,11 @@ public class JavaProjectParser {
                 addJarsUnder(jars, probe.resolve("lib"));
                 probe = probe.getParent();
             }
+            // Every jar inside the repo too. The climb above only ever inspects
+            // <ancestor>/lib, so anything shipped beneath the repo — web/adsm/WEB-INF/lib,
+            // resources/**/lib, a jar sitting loose in a module — was never a candidate.
+            Path repoTop = repoTopOf(sourceRoot);
+            if (scannedRepos.add(repoTop)) addJarsUnder(jars, repoTop);
         }
         return new ArrayList<>(jars);
     }
@@ -294,6 +462,7 @@ public class JavaProjectParser {
         try (var stream = Files.walk(libDir)) {
             stream.filter(Files::isRegularFile)
                     .filter(path -> path.toString().endsWith(".jar"))
+                    .filter(path -> !isExcluded(path))
                     .map(path -> path.toAbsolutePath().normalize())
                     .forEach(jars::add);
         } catch (IOException ignored) {}
@@ -353,6 +522,7 @@ public class JavaProjectParser {
                     stream
                         .filter(p -> p.toString().endsWith(".java"))
                         .filter(Files::isRegularFile)
+                        .filter(p -> !isExcluded(p))
                         .sorted()
                         .forEach(p -> out.add(new RepoFile(p, repoId)));
                 }
@@ -443,7 +613,7 @@ public class JavaProjectParser {
         ThreadLocal.withInitial(this::createNewParserInstance);
 
     private JavaParser createNewParserInstance() {
-        return JavaProjectParser.buildParser(List.of(sourceRoot), null);
+        return JavaProjectParser.buildParser(typeSolverRoots, null);
     }
     /** Parse a file using THIS thread's lite (no-SymbolSolver) parser. Always available. */
     public Optional<CompilationUnit> parseFileNoSymbolsThreadSafe(Path p) {
