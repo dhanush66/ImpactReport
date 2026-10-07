@@ -27,6 +27,12 @@ dist/
 *.jar
 *.war
 
+# Eclipse/JDT compile output. The VS Code Java extension writes one of these when
+# it imports a module as a plain Java project rather than a Maven one, and it
+# mirrors every non-Java resource in the module into it (pom.xml, docs/, even
+# target/). Pure generated duplication - never commit it.
+bin/
+
 # ── Logs / runtime scratch ───────────────────────────────────────────────────
 *.log
 logs/
