@@ -278,7 +278,15 @@ public class JavaProjectParser {
                     typeSolver = new CombinedTypeSolver();
                     ParserConfiguration slim = new ParserConfiguration()
                     .setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_17)
-                    .setAttributeComments(false);
+                    .setAttributeComments(false)
+                    // The solver's OWN parses need a resolver too. Without one, an AST reached
+                    // through toAst() - a callee in another file - cannot resolve anything in
+                    // itself, so a constant like ADSM_ACC_ENTITLEMENT_ACTIONS_TABLE stays an
+                    // identifier instead of folding to "ADSMACCEntitlementActions", and every
+                    // consumer downstream then keys off the wrong string. Safe to point at
+                    // typeSolver before it is populated: JavaSymbolSolver keeps the reference
+                    // and only dereferences it when resolve() is actually called.
+                    .setSymbolResolver(new JavaSymbolSolver(typeSolver));
 
                     typeSolver.add(new ReflectionTypeSolver());
                     for (Path root : roots) {
@@ -475,6 +483,14 @@ public class JavaProjectParser {
     }
 
     public Path sourceRoot() { return sourceRoot; }
+
+    /**
+     * Every package root under the ingested repo — what a SymbolSolver needs, as opposed to
+     * the repo tops in {@link #rootsByRepoId()}. Hand this to any other solver stack
+     * (e.g. {@code ResolverUtils.javaParserFacade}) so it resolves against the same set of
+     * roots this parser does, rather than guessing directory shapes of its own.
+     */
+    public java.util.List<Path> typeSolverRoots() { return typeSolverRoots; }
 
     /** Ordered repoId → list-of-source-roots map, primary first. A repoId may have multiple roots. */
     public java.util.LinkedHashMap<String, java.util.List<Path>> rootsByRepoId() { return rootsByRepoId; }

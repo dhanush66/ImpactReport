@@ -5,7 +5,10 @@ import com.github.javaparser.ast.Node;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
+import com.github.javaparser.ast.body.Parameter;
 import com.github.javaparser.ast.body.VariableDeclarator;
+import com.github.javaparser.ast.expr.ArrayAccessExpr;
+import com.github.javaparser.ast.expr.ArrayCreationExpr;
 import com.github.javaparser.ast.expr.AssignExpr;
 import com.github.javaparser.ast.expr.BinaryExpr;
 import com.github.javaparser.ast.expr.CastExpr;
@@ -18,6 +21,7 @@ import com.github.javaparser.ast.expr.NameExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.StringLiteralExpr;
 import com.github.javaparser.ast.expr.VariableDeclarationExpr;
+import com.github.javaparser.ast.stmt.ForEachStmt;
 import com.github.javaparser.ast.stmt.ReturnStmt;
 
 import com.github.javaparser.resolution.declarations.ResolvedValueDeclaration;
@@ -443,19 +447,18 @@ public class ReflectionResolver implements BoundaryResolver {
             return List.of();
         }
 
-        // 2. A name: chase it back through initializers/assignments.
+        // 2. A name: chase it back through initializers/assignments. Absence of a name is NOT
+        //    a dead end — Class.forName(helper(id)) has a call, not a name, as its argument,
+        //    and the table it reads is still findable by step 3.
         String name = nameOf(arg);
-        if (name == null) {
-            unresolvedTargets.add(describe(forName, "expression: " + arg));
-            return List.of();
-        }
-
-        String viaLiteral = literalFromDeclaration(name, md);
-        if (viaLiteral != null) {
-            List<String> viaTable = candidatesForTable(viaLiteral, forName, "constant");
-            if (viaTable != null) return viaTable;
-            String fqn = asClassName(viaLiteral);
-            if (fqn != null) return List.of(fqn);
+        if (name != null) {
+            String viaLiteral = literalFromDeclaration(name, md);
+            if (viaLiteral != null) {
+                List<String> viaTable = candidatesForTable(viaLiteral, forName, "constant");
+                if (viaTable != null) return viaTable;
+                String fqn = asClassName(viaLiteral);
+                if (fqn != null) return List.of(fqn);
+            }
         }
 
         // 3. The value comes from a table column — fan out over that table's class names.
@@ -463,13 +466,14 @@ public class ReflectionResolver implements BoundaryResolver {
         if (table != null) {
             List<String> viaTable = candidatesForTable(table, forName, "table-column");
             if (viaTable != null) return viaTable;
-            unresolvedTargets.add(describe(forName, "'" + name + "' reads table '" + table
-                + "', which has no class-valued seed data"));
+            unresolvedTargets.add(describe(forName, "'" + (name == null ? arg : name)
+                + "' reads table '" + table + "', which has no class-valued seed data"));
             return List.of();
         }
 
-        unresolvedTargets.add(describe(forName, "'" + name + "' is runtime-valued "
-            + "(no literal initializer, no table read found)"));
+        unresolvedTargets.add(describe(forName, name == null
+            ? "expression: " + arg
+            : "'" + name + "' is runtime-valued (no literal initializer, no table read found)"));
         return List.of();
     }
 
@@ -540,6 +544,203 @@ public class ReflectionResolver implements BoundaryResolver {
         // because a helper that fills it may sit in the same class.
         Node classScope = enclosingClassOf(md);
         return classScope == md ? null : assignmentWithin(name, classScope);
+    }
+
+    /**
+     * Value of a METHOD PARAMETER named {@code name}, read off the call sites of its own
+     * method within {@code classScope}.
+     *
+     * <p>Needed because a parameter is the one producer {@link #assignmentWithin} cannot see:
+     * it is a {@link Parameter} node, not a declaration/assignment/field, and it has no
+     * initializer at all. JavaParser resolves such a name to the Parameter and stops —
+     * "what value does this hold" is data flow, not symbol resolution — so the argument has
+     * to be taken from the callers:
+     * <pre>
+     *   void load(String cls) { Class.forName(cls); }   // cls has no initializer
+     *   void init()           { load("com.foo.Bar"); }  // the value lives here
+     * </pre>
+     *
+     * <p>Two deliberate limits. Only same-class callers are searched — Pass 1 holds one
+     * file's AST at a time, so a caller in another file has no argument expression to read.
+     * And a value is returned only when every matching call site passes the SAME expression:
+     * a parameter fed by disagreeing callers genuinely has several values, and picking one
+     * would invent a CALLS edge that no execution produces.
+     */
+    private static Expression parameterArgumentOf(Expression nameLike, String name,
+                                                  MethodDeclaration md, Node classScope) {
+        // Resolve the reference rather than string-matching it against md's parameter list.
+        // Matching by name only asks "does the current method happen to have a parameter
+        // spelled this way", which is not the same question as "is THIS reference that
+        // parameter". A field that shares its name with a parameter of the method the trace
+        // is currently scoped to would otherwise be handed that parameter's call-site
+        // arguments — values it never receives. resolve() answers the real question, and
+        // reports the parameter's true owner, which need not be md.
+        Parameter param = resolvedParameter(nameLike);
+        if (param == null) {
+            // Degraded path only: no resolver attached, or a genuinely unresolvable name.
+            for (Parameter p : md.getParameters()) {
+                if (p.getNameAsString().equals(name)) { param = p; break; }
+            }
+        }
+        if (param == null) return null;
+
+        // Take the owner from the parameter itself — with resolution it may not be `md`.
+        // Constructors are out of scope: their call sites are ObjectCreationExpr, not
+        // MethodCallExpr, so they would never match the scan below anyway.
+        if (!(param.getParentNode().orElse(null) instanceof MethodDeclaration owner)) return null;
+
+        int index = -1;
+        for (int i = 0; i < owner.getParameters().size(); i++) {
+            // Identity, not equals(): JavaParser compares nodes structurally, so two
+            // same-typed same-named parameters would be indistinguishable.
+            if (owner.getParameter(i) == param) { index = i; break; }
+        }
+        if (index < 0) return null;
+
+        int arity = owner.getParameters().size();
+        String methodName = owner.getNameAsString();
+        Expression only = null;
+        for (MethodCallExpr call : classScope.findAll(MethodCallExpr.class)) {
+            if (!call.getNameAsString().equals(methodName)) continue;
+            // Arity picks the intended overload; getComponentObject(..) has a 4-arg and a
+            // 6-arg form whose parameter at a given index means different things.
+            if (call.getArguments().size() != arity) continue;
+            Expression arg = call.getArgument(index);
+            if (only == null) { only = arg; continue; }
+            if (!only.toString().equals(arg.toString())) return null;
+        }
+        return only;
+    }
+
+    /**
+     * The collection a for-each variable ranges over — {@code for (HashMap row : rows)}
+     * yields {@code rows}.
+     *
+     * <p>A loop variable is declared without an initializer, so {@link #assignmentWithin}
+     * cannot see it and the trace stopped dead at patterns like
+     * {@code for (Properties actionProp : additionalExeActions)} followed by
+     * {@code actionProp.get("actionClass")}. Every element comes from the same iterable, so
+     * stepping to it keeps the walk on the row's real origin.
+     */
+    private static Expression foreachIterableOf(String name, Node scope) {
+        for (ForEachStmt loop : scope.findAll(ForEachStmt.class)) {
+            for (VariableDeclarator declarator : loop.getVariable().getVariables()) {
+                if (declarator.getNameAsString().equals(name)) return loop.getIterable();
+            }
+        }
+        return null;
+    }
+
+    /**
+     * Container types that are constructed empty and filled later. Matched on the simple
+     * type name — the declared type is often the interface ({@code Map}) while the
+     * construction names the implementation ({@code HashMap}), and both appear here.
+     */
+    private static final Set<String> CONTAINER_TYPES = Set.of(
+        "Map", "HashMap", "LinkedHashMap", "TreeMap", "Hashtable", "ConcurrentHashMap",
+        "Properties", "List", "ArrayList", "LinkedList", "Vector", "Stack",
+        "Set", "HashSet", "LinkedHashSet", "TreeSet", "Collection");
+
+    /**
+     * Whether {@code e} builds an EMPTY container — {@code new HashMap<>()},
+     * {@code new String[n]}. Such an expression is a guaranteed dead end for the trace: it
+     * holds no value, and the value the caller wants was written into it somewhere else.
+     */
+    private static boolean isEmptyContainerCreation(Expression e) {
+        Expression x = unwrap(e);
+        if (x instanceof ArrayCreationExpr) return true;
+        return x instanceof ObjectCreationExpr oce
+            && oce.getArguments().isEmpty()
+            && CONTAINER_TYPES.contains(oce.getType().getNameAsString());
+    }
+
+    /**
+     * The value written into the container named {@code name} anywhere in {@code classScope}:
+     * <pre>
+     *   fcComponentVsDataProvider = new HashMap&lt;Long,String&gt;();        // no value here
+     *   fcComponentVsDataProvider.put(componentId, dataProviderClass);  // the value is here
+     * </pre>
+     * Covers map/collection writes and array stores, so the trace can carry on from
+     * {@code dataProviderClass} back to the row read that produced it.
+     *
+     * <p>Returns a value only when every write into the container passes the SAME expression.
+     * A container filled from several sources genuinely holds several values, and picking one
+     * would attribute a class name to a site that never produces it — the same rule
+     * {@link #parameterArgumentOf} applies to disagreeing callers.
+     */
+    private static Expression containerWriteValue(String name, Node classScope) {
+        List<Expression> writes = new ArrayList<>();
+        for (MethodCallExpr call : classScope.findAll(MethodCallExpr.class)) {
+            if (!name.equals(nameOf(call.getScope().orElse(null)))) continue;
+            int valueIndex = containerWriteValueIndex(call.getNameAsString(), call.getArguments().size());
+            if (valueIndex < 0) continue;
+            writes.add(call.getArgument(valueIndex));
+        }
+        for (AssignExpr assign : classScope.findAll(AssignExpr.class)) {
+            if (!(assign.getTarget() instanceof ArrayAccessExpr slot)) continue;
+            if (!name.equals(nameOf(slot.getName()))) continue;
+            writes.add(assign.getValue());
+        }
+        if (writes.isEmpty()) return null;
+
+        Expression first = writes.get(0);
+        boolean identical = writes.stream().allMatch(w -> first.toString().equals(w.toString()));
+        if (identical) return first;
+
+        // Otherwise look only at the writes that read a column. Differing columns off the
+        // SAME receiver all came from one row, so any of them leads back to the same table —
+        // and which column holds the class name is decided later against the seed data, not
+        // here. Writes that are not column reads are ignored rather than disqualifying:
+        // hash.put("VIEW_MODEL_ID", viewModelId) sits alongside
+        // hash.put("CLASS_NAME", (String) r.get("CLASS_NAME")), and only the latter can lead
+        // anywhere. A plain value cannot name a table, so skipping it loses nothing.
+        Expression firstColumnRead = null;
+        String receiver = null;
+        for (Expression write : writes) {
+            String scope = columnAccessorReceiver(write);
+            if (scope == null) continue;
+            if (firstColumnRead == null) { firstColumnRead = write; receiver = scope; continue; }
+            if (!scope.equals(receiver)) return null;   // reads from genuinely different rows
+        }
+        return firstColumnRead;
+    }
+
+    /**
+     * Receiver of a column read such as {@code (String) r.get("CLASS_NAME")}, as text, or
+     * null when the expression is not a column accessor. Used to recognise several writes
+     * that differ only by which column they read.
+     */
+    private static String columnAccessorReceiver(Expression e) {
+        Expression x = unwrap(e);
+        if (!(x instanceof MethodCallExpr mc) || !isColumnAccessor(mc)) return null;
+        return mc.getScope().map(Expression::toString).orElse(null);
+    }
+
+    /** Index of the VALUE argument of a container write, or -1 when this is not one. */
+    private static int containerWriteValueIndex(String method, int argCount) {
+        return switch (method) {
+            case "put", "putIfAbsent", "set" -> argCount == 2 ? 1 : -1;
+            // add(value) on a Collection; add(index, value) on a List.
+            case "add" -> argCount == 1 ? 0 : argCount == 2 ? 1 : -1;
+            case "addElement", "offer", "push" -> argCount == 1 ? 0 : -1;
+            default -> -1;
+        };
+    }
+
+    /**
+     * The {@link Parameter} a name refers to, via the symbol solver, or null when the name is
+     * something else (local, field) or cannot be resolved. {@code toAst()} always yields a
+     * Parameter here — a parameter only ever comes from source, never from a jar.
+     */
+    private static Parameter resolvedParameter(Expression nameLike) {
+        try {
+            if (!(unwrap(nameLike) instanceof NameExpr ne)) return null;
+            ResolvedValueDeclaration decl = ne.resolve();
+            if (!decl.isParameter()) return null;
+            return decl.toAst().orElse(null) instanceof Parameter p ? p : null;
+        } catch (Throwable t) {
+            return null;
+        }
     }
 
     /** Local declaration, assignment, or field declaration of {@code name} inside {@code scope}. */
@@ -996,7 +1197,7 @@ public class ReflectionResolver implements BoundaryResolver {
                     //    lives in a helper (getTechnicianListenerDetails) rather than inline.
                     MethodDeclaration callee = declarationOf(mc, classScope);
                     if (callee != null) {
-                        String inBody = scanBodyForTable(callee);
+                        String inBody = scanBodyForTable(callee, argumentBindings(callee, mc));
                         if (inBody != null) return inBody;
                         // 3. A pass-through like `return listenerClassName;` — follow what it
                         //    returns rather than treating the call as a dead end. This is the
@@ -1024,12 +1225,29 @@ public class ReflectionResolver implements BoundaryResolver {
             //    class-wide search — separately, and only if the name really is a field.
             String name = nameOf(current);
             if (name == null || name.isEmpty()) break;   // nothing more to follow
-            if (!seenNames.add(name)) break;             // cycle
+            // Cycle guard, keyed on the owning scope as well as the name. A bare name is not
+            // unique across a trace that crosses files: `prop` is a local in the caller AND
+            // the name of the Properties built in the callee, and a name-only key treated
+            // the second as a cycle and stopped the walk one hop short of the table.
+            if (!seenNames.add(System.identityHashCode(scopeMethod) + "#" + name)) break;
 
             Expression producer = anyAssignmentTo(name, scopeMethod);
             if (producer == null) producer = fieldAssignmentTo(name, classScope);
             if (producer == null) producer = returnedExpressionOf(name, classScope);
+            // Last: the name may be a parameter, whose value is at the call sites rather
+            // than anywhere inside this method.
+            if (producer == null) producer = foreachIterableOf(name, scopeMethod);
+            if (producer == null) producer = parameterArgumentOf(current, name, scopeMethod, classScope);
             if (producer == null) break;
+            // A container constructed empty carries no value, so following it terminates the
+            // trace. Step to whatever is written into it instead — the map in
+            // FcDefaultLayout is built by put(componentId, dataProviderClass), and it is that
+            // argument that leads back to the row read. Strictly additive: before this, an
+            // empty construction always ended the walk on the next hop.
+            if (isEmptyContainerCreation(producer)) {
+                Expression written = containerWriteValue(name, classScope);
+                if (written != null) producer = written;
+            }
             current = producer;
         }
         return null;
@@ -1147,18 +1365,82 @@ public class ReflectionResolver implements BoundaryResolver {
      * them apart structurally, so guessing picked the wrong one. The column is resolved
      * against the seed data instead, via {@link #CLASS_NAME_COLUMNS}.
      */
-    private String scanBodyForTable(MethodDeclaration decl) {
+    private String scanBodyForTable(MethodDeclaration decl, Map<String, Expression> bindings) {
+        String firstFound = null;
         for (MethodCallExpr call : decl.findAll(MethodCallExpr.class)) {
-            String table = tableOf(call);
-            if (table == null) table = literalTableArg(call.getArguments());
-            if (table != null) return table;
+            String table = bindParameterTable(tableOrLiteralArg(call, call.getArguments()), decl, bindings);
+            if (table == null) continue;
+            if (firstFound == null) firstFound = table;
+            if (hasClassSeedData(table)) return table;
         }
         for (ObjectCreationExpr oce : decl.findAll(ObjectCreationExpr.class)) {
-            String table = tableOf(oce);
-            if (table == null) table = literalTableArg(oce.getArguments());
-            if (table != null) return table;
+            String table = bindParameterTable(tableOrLiteralArg(oce, oce.getArguments()), decl, bindings);
+            if (table == null) continue;
+            if (firstFound == null) firstFound = table;
+            if (hasClassSeedData(table)) return table;
         }
-        return null;
+        return firstFound;
+    }
+
+    private static String tableOrLiteralArg(Expression call, List<Expression> args) {
+        String table = tableOf(call);
+        return table != null ? table : literalTableArg(args);
+    }
+
+    /**
+     * Whether the seed data gives {@code table} any class-valued column.
+     *
+     * <p>Bodies often touch several tables — {@code getRequestActionDetails} reads
+     * ADSMReqMonitorTask, then joins ADSMWorkFlowActions (which carries CLASS_NAME), then
+     * ADSMRequestSubCategory. Taking whichever came first picked a table with no class data
+     * and the site resolved to nothing. Since the only reason to find a table here is to read
+     * class names out of it, the one that actually has them is the right answer.
+     *
+     * <p>When no table in the body has class data the first is still returned, so bodies that
+     * resolved before resolve to exactly the same table now.
+     */
+    private boolean hasClassSeedData(String table) {
+        if (tables == null || table == null || table.isEmpty()) return false;
+        for (String column : CLASS_NAME_COLUMNS) {
+            if (!tables.classNamesForExactColumn(table, column).isEmpty()) return true;
+        }
+        return false;
+    }
+
+    /**
+     * Callee parameter name -> the argument expression supplied at this call site. Lets a
+     * body that queries {@code obj.getRow(tableName)} be read in the caller's terms, where
+     * {@code tableName} was passed as {@code "ADSMReports"}.
+     */
+    private static Map<String, Expression> argumentBindings(MethodDeclaration callee, MethodCallExpr call) {
+        Map<String, Expression> bindings = new HashMap<>();
+        int shared = Math.min(callee.getParameters().size(), call.getArguments().size());
+        for (int i = 0; i < shared; i++) {
+            bindings.put(callee.getParameter(i).getNameAsString(), call.getArgument(i));
+        }
+        return bindings;
+    }
+
+    /**
+     * Resolves a table token that is really one of {@code decl}'s parameters.
+     *
+     * <p>{@code CommonUtil.getProperties(DataObject obj, String tableName)} queries
+     * {@code obj.getRow(tableName)}: the table is not in this method at all, it arrived as an
+     * argument. Without this the token {@code "tableName"} was returned verbatim and then
+     * looked up as though a table were named that — the wrong-table symptom.
+     *
+     * <p>Returns null when the parameter has no binding: an unknown table must read as
+     * unknown, never as the parameter's own identifier.
+     */
+    private static String bindParameterTable(String table, MethodDeclaration decl,
+                                             Map<String, Expression> bindings) {
+        if (table == null) return null;
+        for (Parameter p : decl.getParameters()) {
+            if (!p.getNameAsString().equals(table)) continue;
+            Expression bound = bindings.get(table);
+            return bound == null ? null : literalOf(bound);
+        }
+        return table;
     }
 
     /**

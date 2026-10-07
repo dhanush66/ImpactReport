@@ -384,12 +384,11 @@ public class IngestCmd implements Callable<Integer> {
                 new WebXmlResolver(webxmlXmlRoots()),
                 new ServletResolver(),
                 new SchedulerResolver(taskflowXmlPathsFromConfig(), delayedTaskCategoryXmlFromConfig(),
-                    ResolverUtils.javaParserFacade(
-                        rootsByRepoId.values().stream().flatMap(List::stream).collect(java.util.stream.Collectors.toList()))),
+                    ResolverUtils.javaParserFacade(parser.typeSolverRoots())),
                 new ThreadStartResolver(),
                 new DbTableResolver(),
-                new RestApiXmlResolver(AdspProductApiXmlFromConfig(), ResolverUtils.javaParserFacade(
-                        rootsByRepoId.values().stream().flatMap(List::stream).collect(java.util.stream.Collectors.toList()))),
+                new RestApiXmlResolver(AdspProductApiXmlFromConfig(),
+                    ResolverUtils.javaParserFacade(parser.typeSolverRoots())),
                 new io.spmp.impact.extract.resolver.ServletApiXmlResolver(servletApiXmlFromConfig()),
                 new DbSchemaXmlResolver(allXmlConfRoots),
                 new SecurityXmlResolver(securityapiv2XmlRoots()),
