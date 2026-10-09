@@ -91,12 +91,13 @@ public class SliceExecutor {
         System.out.printf("[analyze] fqn reconciliation: %d input methods -> %d graph methods (unmapped: %d)%n",
             changedMethodFqns.size(), graphMatchCount, unmappedInputs);
 
-        // Virtual-dispatch expansion: if a changed method overrides a parent method,
-        // callers of the parent should also count as reaching the changed method.
-        // Expand $changed to include every ancestor reachable via :OVERRIDES, so the
-        // existing backward-slice queries pick those callers up automatically.
+        // Virtual-dispatch expansion: a changed method may be reached only through dynamic
+        // binding — a call written against a supertype that runs this override at runtime.
+        // DynamicBindingResolver records those as :OVERRIDES from the dispatching method to
+        // the implementation, so pull in the dispatchers and let the existing backward-slice
+        // queries find their callers.
         // We expand on the RECONCILED set (graph FQNs) so the :OVERRIDES match finds real nodes.
-        List<String> methodFqns = expandWithOverrideParents(reconciled);
+        List<String> methodFqns = expandWithDispatchers(reconciled);
 
         //Map<String, ForwardRow>  forwardRaw  = runForward(methodFqns);
         Map<String, BackwardRow> backwardRawApi = runBackwardApi(methodFqns);
@@ -1755,30 +1756,42 @@ public class SliceExecutor {
     }
 
     /**
-     * Expand the changed-method set with every method it overrides (transitively up the
-     * inheritance chain). Lets backward-slice queries find callers of interface/parent
-     * methods that resolve via virtual dispatch to a changed override.
+     * Expand the changed-method set with every method that virtually dispatches to it.
+     *
+     * <p>{@code DynamicBindingResolver} writes {@code :OVERRIDES} pointing <em>from the method
+     * containing the call to the implementation that runs</em>. So for a changed
+     * implementation the dispatchers are found by traversing the edge backwards — follow it
+     * forwards and a changed method expands to things it dispatches to, which are not callers
+     * of it and would widen the slice with unrelated methods.
+     *
+     * <p>Adding the dispatchers is what makes the backward slices below work: an entry point
+     * that reaches {@code WorkFlowBulkCommitListener$ReqMonitorFollowCommitAction.run()}
+     * reaches a changed {@code CommitGroupAttributes.completeADActions()} at runtime, even
+     * though no static call edge says so.
+     *
+     * <p>The {@code *1..5} chain stays meaningful in this direction: each hop is "contains a
+     * dispatch call to", so a path {@code d → x → m} means reaching {@code d} runs {@code m}.
      */
-    private List<String> expandWithOverrideParents(List<String> originals) {
+    private List<String> expandWithDispatchers(List<String> originals) {
         if (originals.isEmpty()) return originals;
         Set<String> expanded = new LinkedHashSet<>(originals);
         try (CResult r = writer.session().run(
             "UNWIND $changed AS fqn " +
             "MATCH (m:Method {fqn: fqn}) " +
-            "OPTIONAL MATCH (m)-[:OVERRIDES*1..5]->(parent:Method) " +
-            "RETURN collect(DISTINCT parent.fqn) AS parents",
+            "OPTIONAL MATCH (dispatcher:Method)-[:OVERRIDES*1..5]->(m) " +
+            "RETURN collect(DISTINCT dispatcher.fqn) AS dispatchers",
             Map.of("changed", originals))) {
             if (r.hasNext()) {
-                r.next().get("parents").asList(v -> v.asString(null))
+                r.next().get("dispatchers").asList(v -> v.asString(null))
                     .stream().filter(s -> s != null && !s.isEmpty())
                     .forEach(expanded::add);
             }
         } catch (Throwable t) {
-            System.err.println("[SliceExecutor] override-expansion failed: " + t.getMessage());
+            System.err.println("[SliceExecutor] dispatch-expansion failed: " + t.getMessage());
         }
         int added = expanded.size() - originals.size();
         if (added > 0) {
-            System.out.printf("[analyze] virtual-dispatch expansion: %d changed -> %d after override-parents (+%d)%n",
+            System.out.printf("[analyze] virtual-dispatch expansion: %d changed -> %d after dispatchers (+%d)%n",
                 originals.size(), expanded.size(), added);
         }
         return new ArrayList<>(expanded);

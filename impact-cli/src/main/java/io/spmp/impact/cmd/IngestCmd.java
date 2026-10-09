@@ -402,6 +402,12 @@ public class IngestCmd implements Callable<Integer> {
                 // the frozen GlobalIndex (see BoundaryResolver.indexFrozen); the XML dir
                 // supplies the CLASS_NAME candidate set for table-backed targets.
                 new io.spmp.impact.extract.resolver.ReflectionResolver(tableXmlDirFromConfig()),
+                // Virtual dispatch -> CALLS edges with kind='virtual-dispatch'. A call written
+                // against a supertype runs the most-derived override at runtime, which the
+                // static call graph cannot see. Like ReflectionResolver it only collects during
+                // Pass 1 and resolves in afterAll, because the hierarchy is not known until the
+                // index is frozen.
+                new io.spmp.impact.extract.resolver.DynamicBindingResolver(),
                 //new ServletForwardConfigResolver(allSecurityRoots, allXmlConfRoots),
                 // Must be LAST: reads batch.exposes from all XML resolvers above,
                 // expands class-level URL mappings (no method in XML) into per-method

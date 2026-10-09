@@ -1,6 +1,7 @@
 package io.spmp.impact.extract;
 
 import com.github.javaparser.ast.Node;
+import com.github.javaparser.ast.NodeList;
 import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.ConstructorDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
@@ -20,6 +21,7 @@ import com.github.javaparser.ast.expr.LongLiteralExpr;
 import com.github.javaparser.ast.expr.MethodCallExpr;
 import com.github.javaparser.ast.expr.Name;
 import com.github.javaparser.ast.expr.NameExpr;
+import com.github.javaparser.ast.expr.NullLiteralExpr;
 import com.github.javaparser.ast.expr.ObjectCreationExpr;
 import com.github.javaparser.ast.expr.StringLiteralExpr;
 import com.github.javaparser.ast.expr.SuperExpr;
@@ -114,6 +116,10 @@ public final class BodyCollector {
      *                               for FIELD_REF: the field's declared type; null otherwise
      * @param simpleName             the called method's simple name (or "&lt;init&gt;" for constructors)
      * @param arity                  number of arguments at the call site
+     * @param argTypes               static type of each argument, resolved once here so no consumer
+     *                               re-walks the AST: an FQN for reference types, the keyword for
+     *                               primitives, brackets kept for arrays, and {@link #UNKNOWN_ARG}
+     *                               where the type cannot be worked out. Always {@code arity} long.
      */
     public record CallSite(
         String fromMethodFqn,
@@ -124,8 +130,16 @@ public final class BodyCollector {
         String scopeText,
         String resolvedScopeFqn,
         String simpleName,
-        int arity
+        int arity,
+        List<String> argTypes
     ) {}
+
+    /**
+     * Placeholder in {@link CallSite#argTypes} for an argument whose type is unknown — an
+     * unresolvable expression, or a {@code null} literal, which is assignable to every reference
+     * type and so constrains nothing. Consumers must treat it as matching any parameter type.
+     */
+    public static final String UNKNOWN_ARG = "?";
 
     /** Field read/write. */
     public record FieldAccessSite(
@@ -419,7 +433,7 @@ public final class BodyCollector {
         }
 
         calls.add(new CallSite(fromMethodFqn, enclosingClassFqn, filePath, line,
-            kind, scopeText, resolvedScopeFqn, simpleName, arity));
+            kind, scopeText, resolvedScopeFqn, simpleName, arity, argumentTypes(mc.getArguments())));
     }
 
     private void collectConstructor(ObjectCreationExpr oc) {
@@ -449,7 +463,83 @@ public final class BodyCollector {
             resolvedFqn = "";
         }
         calls.add(new CallSite(fromMethodFqn, enclosingClassFqn, filePath, line,
-            ScopeKind.CONSTRUCTOR, typeName, resolvedFqn, "<init>", arity));
+            ScopeKind.CONSTRUCTOR, typeName, resolvedFqn, "<init>", arity,
+            argumentTypes(oc.getArguments())));
+    }
+
+    // ─── Argument types ──────────────────────────────────────────────────
+
+    /** Static type of each argument; see {@link CallSite#argTypes}. */
+    private List<String> argumentTypes(NodeList<Expression> args) {
+        if (args.isEmpty()) return List.of();      // shared instance: most calls take no args
+        List<String> types = new ArrayList<>(args.size());
+        for (Expression arg : args) types.add(argumentType(arg));
+        return List.copyOf(types);
+    }
+
+    /**
+     * Same order of attempts as receiver resolution in {@link #collectCall} — symbol solver
+     * first, lexical fallbacks after — with two differences that matter for arguments:
+     * <ul>
+     *   <li>A cast is NOT stripped: {@code (Foo) x} passed as an argument has type {@code Foo},
+     *       whereas {@link #unwrap} keeps the cast for receivers for a different reason.</li>
+     *   <li>Literals are primitives, not wrappers. {@link #literalScopeTypeFqn} maps {@code 1}
+     *       to {@code java.lang.Integer}, correct for a receiver ({@code 1.toString()} boxes)
+     *       but wrong for an argument, which binds to an {@code int} parameter. Literals are also
+     *       answered without the solver at all, since their type is in the token.</li>
+     * </ul>
+     * Must never throw: an uncaught exception here aborts extraction for the whole file, the
+     * same hazard the scope resolution above guards against.
+     */
+    private String argumentType(Expression arg) {
+        Expression e = arg;
+        while (e instanceof EnclosedExpr enc) e = enc.getInner();
+
+        if (e instanceof NullLiteralExpr) return UNKNOWN_ARG;
+        if (e instanceof LiteralExpr literal) {
+            String t = literalArgumentType(literal);
+            if (t != null) return t;
+        }
+        try {
+            ResolvedType rt = e.calculateResolvedType();
+            if (rt.isNull()) return UNKNOWN_ARG;
+            if (rt.isPrimitive()) return rt.asPrimitive().describe();
+            if (rt.isReferenceType()) return rt.asReferenceType().getQualifiedName();
+            if (rt.isArray()) return rt.describe();
+        } catch (Throwable ignored) {
+            // No solver on this CU, or an unresolvable symbol: fall through to lexical answers.
+        }
+        if (e instanceof CastExpr cast) return typeTextKeepingArrays(cast.getType());
+        if (e instanceof ObjectCreationExpr oc) return typeTextKeepingArrays(oc.getType());
+        if (e instanceof NameExpr ne) {
+            String declared = lookup(ne.getNameAsString());
+            if (declared != null) return declared;
+        }
+        return UNKNOWN_ARG;
+    }
+
+    private static String literalArgumentType(LiteralExpr literal) {
+        if (literal instanceof StringLiteralExpr)  return "java.lang.String";
+        if (literal instanceof IntegerLiteralExpr) return "int";
+        if (literal instanceof LongLiteralExpr)    return "long";
+        if (literal instanceof BooleanLiteralExpr) return "boolean";
+        if (literal instanceof CharLiteralExpr)    return "char";
+        if (literal instanceof DoubleLiteralExpr d) {
+            String v = d.getValue();
+            return v.endsWith("f") || v.endsWith("F") ? "float" : "double";
+        }
+        return null;                                // text blocks etc.: let the solver decide
+    }
+
+    /**
+     * {@link #resolveTypeText} plus the array brackets it strips — that method drops them on
+     * purpose for receivers (array methods come from Object), but for an argument the
+     * dimensions are part of the signature: {@code foo(String)} and {@code foo(String[])}
+     * are different overloads.
+     */
+    private String typeTextKeepingArrays(Type type) {
+        String base = resolveTypeText(type);
+        return base == null ? UNKNOWN_ARG : base + "[]".repeat(type.getArrayLevel());
     }
 
     private void collectFieldAccess(FieldAccessExpr fa, boolean isWrite) {

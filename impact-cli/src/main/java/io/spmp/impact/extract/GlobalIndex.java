@@ -65,8 +65,20 @@ public final class GlobalIndex {
     private Map<String, List<String>> implementsByChild = new ConcurrentHashMap<>();
     private boolean frozen = false;
 
-    // Memoized ancestor walks. Built lazily on first lookup in Pass 2.
+    /**
+     * Inverse of {@code extendsByChild} + {@code implementsByChild}: parent -> direct
+     * children. Built in {@link #freeze()} rather than during recording, because the two
+     * child maps are written concurrently and only complete once Pass 1a finishes.
+     *
+     * <p>Needed because inheritance is only ever recorded upward. Answering "which classes
+     * derive from this one" — the question dynamic dispatch asks — is impossible from the
+     * child-keyed maps alone without scanning every entry.
+     */
+    private Map<String, List<String>> childrenByParent = Map.of();
+
+    // Memoized hierarchy walks. Built lazily on first lookup in Pass 2.
     private final Map<String, Set<String>> ancestorCache = new ConcurrentHashMap<>();
+    private final Map<String, Set<String>> descendantCache = new ConcurrentHashMap<>();
 
     // ─── Build phase (called from Pass 1a workers) ───────────────────────
 
@@ -139,12 +151,24 @@ public final class GlobalIndex {
         Map<String, List<String>> iFrozen = new HashMap<>(implementsByChild.size());
         implementsByChild.forEach((k, v) -> iFrozen.put(k, List.copyOf(v)));
         implementsByChild = Map.copyOf(iFrozen);
+
+        // Invert both maps in one pass now that every edge is in. A child is listed once per
+        // parent, so a class implementing an interface AND extending a base appears under both.
+        Map<String, List<String>> inverted = new HashMap<>();
+        extendsByChild.forEach((child, parents) ->
+            parents.forEach(p -> inverted.computeIfAbsent(p, k -> new ArrayList<>(2)).add(child)));
+        implementsByChild.forEach((child, parents) ->
+            parents.forEach(p -> inverted.computeIfAbsent(p, k -> new ArrayList<>(2)).add(child)));
+        Map<String, List<String>> cFrozen = new HashMap<>(inverted.size());
+        inverted.forEach((k, v) -> cFrozen.put(k, List.copyOf(v)));
+        childrenByParent = Map.copyOf(cFrozen);
+
         frozen = true;
     }
 
     public boolean isFrozen() { return frozen; }
 
-    // ─── Read phase (called from Pass 2 / Pass 3) ────────────────────────
+    // ─── Read phase (called from Pass 2 and resolver afterAll) ───────────
 
     public ClassInfo classOf(String fqn) {
         return classByFqn.get(fqn);
@@ -199,6 +223,43 @@ public final class GlobalIndex {
         }
         Set<String> result = Set.copyOf(out);
         ancestorCache.put(childFqn, result);
+        return result;
+    }
+
+    /**
+     * Classes that directly extend or implement {@code parentFqn}. Empty when it is a leaf.
+     * Only meaningful after {@link #freeze()} — the inverse map is built there.
+     */
+    public List<String> directChildren(String parentFqn) {
+        if (parentFqn == null) return List.of();
+        return childrenByParent.getOrDefault(parentFqn, List.of());
+    }
+
+    /**
+     * Every class transitively below {@code parentFqn}. The downward counterpart of
+     * {@link #transitiveAncestors}, and the set virtual dispatch needs: a call written
+     * against a supertype can land on any of these at runtime.
+     *
+     * <p>Memoized and cycle-safe in the same shape as the ancestor walk. The result excludes
+     * {@code parentFqn} itself, so a caller that also wants the declaring class must add it.
+     */
+    public Set<String> transitiveDescendants(String parentFqn) {
+        if (parentFqn == null) return Set.of();
+        Set<String> cached = descendantCache.get(parentFqn);
+        if (cached != null) return cached;
+        LinkedHashSet<String> out = new LinkedHashSet<>();
+        ArrayDeque<String> queue = new ArrayDeque<>(directChildren(parentFqn));
+        Set<String> visited = new HashSet<>();
+        while (!queue.isEmpty()) {
+            String c = queue.poll();
+            if (!visited.add(c)) continue;
+            out.add(c);
+            for (String cc : directChildren(c)) {
+                if (!visited.contains(cc)) queue.add(cc);
+            }
+        }
+        Set<String> result = Set.copyOf(out);
+        descendantCache.put(parentFqn, result);
         return result;
     }
 

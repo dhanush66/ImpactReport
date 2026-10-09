@@ -256,14 +256,14 @@ public class ExtractionBatch {
     }
 
     /**
-     * Move every "leaf" collection (data that does NOT feed {@code emitOverrides}'s ancestor
-     * walk) into a fresh delta batch and clear it in this one. Used for streaming flush:
-     * after every N processed files the caller drains, writes the delta to Neo4j, and lets
-     * the caller proceed with a slimmer in-memory state.
+     * Move every "leaf" collection into a fresh delta batch and clear it in this one. Used
+     * for streaming flush: after every N processed files the caller drains, writes the delta
+     * to Neo4j, and lets the caller proceed with a slimmer in-memory state.
      *
      * <p>Retained (NOT drained): {@link #classes}, {@link #methods}, {@link #fields},
      * {@link #extendsEdges}, {@link #implementsEdges}, {@link #classToFile}, {@link #overrides}.
-     * These are all needed by {@code CoreExtractor.emitOverrides()} after the file loop.
+     * The flush happens before resolver {@code afterAll}, and {@code DynamicBindingResolver}
+     * appends to {@link #overrides} there — draining it would discard those edges.
      */
     public ExtractionBatch drainLeafCollections() {
         ExtractionBatch d = new ExtractionBatch(repoId, commitSha);

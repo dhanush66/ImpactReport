@@ -87,8 +87,10 @@ import java.util.stream.Collectors;
  * {@link FieldAccessEdge}s. Every call site produces 1..N edges (or 1 "unresolved"
  * placeholder) — count is preserved end-to-end.
  *
- * <h3>Pass 3: emitOverrides (unchanged)</h3>
- * <p>Uses {@link GlobalIndex#transitiveAncestors} for the ancestor walk.
+ * <p>There is no Pass 3. OVERRIDES edges used to be emitted here from the index; they now
+ * come from {@code DynamicBindingResolver}, which runs in {@code afterAll} and records
+ * virtual dispatch (dispatching method → implementation) rather than the classical
+ * child-overrides-parent pair.
  */
 public class CoreExtractor {
 
@@ -249,10 +251,6 @@ public class CoreExtractor {
         if (partialFlushSink != null) {
             partialFlushSink.accept(master.drainLeafCollections());
         }
-
-        // ── Pass 3: emit OVERRIDES via the index ─────────────────────
-        long p3Start = System.nanoTime();
-
 
         long runSec = (System.nanoTime() - runStart) / 1_000_000_000L;
         System.out.printf("[CoreExtractor] total run: %ds (%d classes, %d methods, %d calls%n",
@@ -692,67 +690,6 @@ public class CoreExtractor {
         resolver.shutdown();
     }
 
-    // ─── Pass 3 ─────────────────────────────────────────────────────────
-
-
-
-    private static String[] sigParts(MethodNode m) {
-        String fqn = m.fqn();
-        int paren = fqn.indexOf('(');
-        if (paren < 0) return new String[]{ m.simpleName() == null ? "" : m.simpleName() };
-        int closeParen = fqn.lastIndexOf(')');
-        String paramStr = closeParen > paren ? fqn.substring(paren + 1, closeParen) : "";
-        if (paramStr.isEmpty()) return new String[]{ m.simpleName() };
-        String[] params = paramStr.split(",");
-        String[] out = new String[params.length + 1];
-        out[0] = m.simpleName();
-        for (int i = 0; i < params.length; i++) out[i + 1] = params[i].trim();
-        return out;
-    }
-
-    /**
-     * Signature compatibility for OVERRIDES detection. Two signatures match if:
-     * <ol>
-     *   <li>Same simple method name (position 0).</li>
-     *   <li>Same arity (parameter count).</li>
-     *   <li>For each parameter position: either side is {@code ?} (unresolved wildcard),
-     *       OR the FQNs are equal, OR their SIMPLE NAMES are equal.</li>
-     * </ol>
-     *
-     * <p>The simple-name match handles the multi-wildcard-import case where the same
-     * conceptual class is resolved to different FQNs per file (e.g.,
-     * {@code com.foo.workflow.AdventNetResourceBundle} in one file vs
-     * {@code com.foo.i18n.AdventNetResourceBundle} in another — both mean the i18n class
-     * but our same-package fallback fired for one). Real-world false-positive risk is
-     * minimal because Java code conventionally uses distinct simple names for distinct
-     * concepts; for impact analysis, an extra edge is safer than a missed one.
-     */
-    private static boolean signaturesCompatible(String[] a, String[] b) {
-        if (a == null || b == null || a.length != b.length) return false;
-        if (!a[0].equals(b[0])) return false;
-        for (int i = 1; i < a.length; i++) {
-            if ("?".equals(a[i]) || "?".equals(b[i])) continue;
-            if (a[i].equals(b[i])) continue;
-            // Simple-name match — handles cross-file wildcard-import variance.
-            if (simpleNameOfType(a[i]).equals(simpleNameOfType(b[i]))) continue;
-            return false;
-        }
-        return true;
-    }
-
-    /**
-     * Extract the trailing simple name from a parameter-type FQN, ignoring generics.
-     * E.g. {@code com.foo.HashMap<java.lang.String,java.lang.Long>} → {@code HashMap}.
-     * Falls through to the whole string when no dot is present.
-     */
-    private static String simpleNameOfType(String fqn) {
-        if (fqn == null || fqn.isEmpty()) return "";
-        int lt = fqn.indexOf('<');
-        String base = lt > 0 ? fqn.substring(0, lt) : fqn;
-        int dot = base.lastIndexOf('.');
-        return dot < 0 ? base : base.substring(dot + 1);
-    }
-
 
     /**
      * Task #98 — extract a literal initializer value from a field declaration so the
@@ -852,7 +789,8 @@ public class CoreExtractor {
      *
      * <p>This matters more than a typical FQN cleanup because EXTENDS / IMPLEMENTS feed
      * {@link GlobalIndex#transitiveAncestors} — which CallResolver uses for unqualified and
-     * inherited-field resolution, and {@link #emitOverrides} uses to find override parents.
+     * inherited-field resolution, and {@code DynamicBindingResolver} uses to find the
+     * implementation a virtual call dispatches to.
      * A wrong supertype FQN silently truncates every one of those ancestor walks.
      *
      * <p>Catches {@link Throwable}, not just UnsolvedSymbolException: files above

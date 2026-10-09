@@ -206,8 +206,8 @@ public class JavaProjectParser {
      * (e.g. ADSM webclient's {@code ReportResultUtil.java} at 369 KB / 7,000+ lines /
      * 1,000+ if-statements) dominate ingest time and heap. The graph still gets every
      * :Class / :Method / :CALLS node from these files; the only loss is precise param
-     * types (they show as {@code ?}), which the fuzzy-signature matcher in
-     * {@code CoreExtractor.emitOverrides} already tolerates.
+     * types (they show as {@code ?}). Call resolution matches on name and arity, so those
+     * still resolve — only overloads of the same arity become indistinguishable.
      */
     private static final long LARGE_FILE_THRESHOLD_BYTES = 150_000L;
 
@@ -222,8 +222,9 @@ public class JavaProjectParser {
      * <p>Used for files / repos where full SymbolSolver resolution is pathologically slow
      * (large generated code, deep generic chains, big if-else towers). The file's
      * :Class / :Method / :Field / :CALLS / :EXTENDS nodes + edges are all still emitted —
-     * only param-type precision on a fraction of CALL edges is degraded, which the fuzzy
-     * signature matcher in {@code CoreExtractor.signaturesCompatible} already tolerates.
+     * only param-type precision on a fraction of CALL edges is degraded. Call resolution
+     * matches on name and arity, so a {@code ?} in place of a param type still resolves;
+     * it only stops overloads of the same arity being told apart.
      */
     private static JavaParser buildParserNoSymbols() {
         ParserConfiguration cfg = new ParserConfiguration()
