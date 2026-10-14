@@ -5,7 +5,11 @@ import com.github.javaparser.ParseResult;
 import com.github.javaparser.ParserConfiguration;
 import com.github.javaparser.ast.CompilationUnit;
 import com.github.javaparser.resolution.TypeSolver;
+import com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration;
+import com.github.javaparser.resolution.model.SymbolReference;
 import com.github.javaparser.symbolsolver.JavaSymbolSolver;
+import com.github.javaparser.symbolsolver.cache.GuavaCache;
+import com.google.common.cache.CacheBuilder;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.CombinedTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JarTypeSolver;
 import com.github.javaparser.symbolsolver.resolution.typesolvers.JavaParserTypeSolver;
@@ -263,6 +267,40 @@ public class JavaProjectParser {
     }
 
     public static volatile CombinedTypeSolver sharedTypeSolver;
+
+    /** Upper bound on cached FQN lookups; the repo plus its jars resolve ~10k distinct types. */
+    private static final long TYPE_LOOKUP_CACHE_MAX = 100_000L;
+
+    /**
+     * Cache for {@link CombinedTypeSolver}'s FQN → type lookups, replacing its default.
+     *
+     * <p>The default is {@code InMemoryCache}: {@code Collections.synchronizedMap(new WeakHashMap())}.
+     * Shared by every Pass 1 worker, that is wrong twice over:
+     * <ul>
+     *   <li><b>Weak keys.</b> Lookup keys are FQN strings built on the fly, so nothing else holds
+     *       them and any GC may drop the entry. With heap to spare that costs little — a probe
+     *       over 400 files kept ~10k entries and lost a handful. But once the heap is near full,
+     *       GC runs continuously and wipes the cache every cycle; every lookup then rescans all
+     *       16 source solvers and ~390 jar solvers, which allocates more, which triggers more GC.
+     *       That feedback loop is why a run that does minutes of real work per thread could crawl
+     *       at 0.1 files/s for hours with the heap pinned at its limit.</li>
+     *   <li><b>One global lock.</b> {@code synchronizedMap} serializes every type lookup from
+     *       every worker on a single monitor.</li>
+     * </ul>
+     * Guava gives strong keys (entries leave only by the size bound or memory pressure, never
+     * because a String became unreachable) and lock striping across workers. Values are soft:
+     * a resolved declaration holds its whole CompilationUnit, so strong values could pin every
+     * AST in the repo; soft values let the JVM reclaim cold entries before running out of memory
+     * while hot ones stay. Unsolved results are cached here too, so misses stop rescanning.
+     */
+    private static com.google.common.cache.Cache<String, SymbolReference<ResolvedReferenceTypeDeclaration>>
+            newTypeLookupCache() {
+        return CacheBuilder.newBuilder()
+            .maximumSize(TYPE_LOOKUP_CACHE_MAX)
+            .softValues()
+            .concurrencyLevel(8)
+            .build();
+    }
     /** Build a JavaParser whose SymbolSolver covers {@code roots}, tuned for low memory. */
     private static JavaParser buildParser(Collection<Path> roots, Path primaryForSiblingHeuristic) {
         // Parser config used for type-solver-internal parses (where memory dominates).
@@ -276,7 +314,10 @@ public class JavaProjectParser {
             synchronized (JavaProjectParser.class) {
                 typeSolver = sharedTypeSolver;
                 if (typeSolver == null) {
-                    typeSolver = new CombinedTypeSolver();
+                    typeSolver = new CombinedTypeSolver(
+                        CombinedTypeSolver.ExceptionHandlers.IGNORE_NONE,   // same as the no-arg default
+                        List.<TypeSolver>of(),
+                        GuavaCache.create(newTypeLookupCache()));
                     ParserConfiguration slim = new ParserConfiguration()
                     .setLanguageLevel(ParserConfiguration.LanguageLevel.JAVA_17)
                     .setAttributeComments(false)

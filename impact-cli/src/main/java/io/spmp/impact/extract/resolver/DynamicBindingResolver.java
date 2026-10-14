@@ -14,9 +14,11 @@ import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.LinkedHashSet;
 import java.util.List;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ConcurrentLinkedQueue;
@@ -108,12 +110,11 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  *   <li>Call sites inside <b>constructors</b> are not seen: {@code BoundaryResolver} has no
  *       constructor hook ({@code CoreExtractor.walkConstructorForPass1} does not invoke
  *       resolvers). Virtual calls during construction are therefore missed.</li>
- *   <li>Call sites match declarations on the argument types {@link BodyCollector.CallSite}
- *       resolves at collection time, falling back to arity when nothing matches — the
- *       comparison is by name and cannot see subtyping, so a {@code String} argument against an
- *       {@code (Object)} parameter needs the fallback. An argument that would not resolve is
- *       {@link BodyCollector#UNKNOWN_ARG} and matches anything; if that leaves same-arity
- *       overloads indistinguishable, each is dispatched rather than one picked arbitrarily.</li>
+ *   <li>Call sites match declarations on {@link BodyCollector.CallSite#argTypes}, which holds
+ *       the parameter types of the declaration {@code MethodCallExpr.resolve()} chose — so when
+ *       the call resolved, matching is exact, subtyping and varargs included. When it did not,
+ *       every entry is {@link BodyCollector#UNKNOWN_ARG}, matching degrades to arity, and
+ *       same-arity overloads are each dispatched rather than one picked arbitrarily.</li>
  *   <li>Generic erasure is approximated textually ({@code List<Foo>} → {@code List}), so a
  *       generic base method and a specialised subclass method are not recognised as an
  *       override pair.</li>
@@ -232,8 +233,9 @@ public class DynamicBindingResolver implements BoundaryResolver {
             return;
         }
 
+        long started = System.nanoTime();
         Set<String> emitted = new HashSet<>();
-        int sitesResolved = 0, capped = 0, chainHits = 0;
+        int sitesResolved = 0, capped = 0, chainHits = 0, leafSkips = 0;
         for (BodyCollector.CallSite site : selfCalls) {
             // Walk the receiver chain innermost-first and take the first class in which the
             // name is visible. That is the dispatch base, and the reason an unqualified call
@@ -250,10 +252,10 @@ public class DynamicBindingResolver implements BoundaryResolver {
             if (base == null) continue;                     // not a method of this hierarchy
             if (!base.equals(chain.get(0))) chainHits++;
 
-            // Descendants come straight from the index.
-            Set<String> runtimeTypes = new LinkedHashSet<>();
-            if (isConcrete(base)) runtimeTypes.add(base);
-            runtimeTypes.addAll(index.transitiveDescendants(base));
+            // A base with no descendants cannot dispatch anywhere new: every runtime type is the
+            // base itself, which runs the statically bound method — already a CALLS edge from
+            // Pass 2. Most sites in the repo are like this, so bail before any hierarchy work.
+            if (index.transitiveDescendants(base).isEmpty()) { leafSkips++; continue; }
 
             int emittedHere = 0;
             boolean any = false;
@@ -265,13 +267,7 @@ public class DynamicBindingResolver implements BoundaryResolver {
             for (DeclaredMethod staticTarget : staticTargets) {
                 if (!staticTarget.virtual()) continue;      // static/private/final/abstract
                 if (finalClasses.contains(staticTarget.ownerFqn())) continue;
-                for (String runtimeType : runtimeTypes) {
-                    if (!isConcrete(runtimeType)) continue;
-                    DeclaredMethod impl = mostDerivedImplementation(runtimeType, staticTarget);
-                    if (impl == null) continue;
-                    // The statically bound target is already a plain CALLS edge from Pass 2;
-                    // only the overrides add information.
-                    if (impl.fqn().equals(staticTarget.fqn())) continue;
+                for (DeclaredMethod impl : implementationsFor(base, staticTarget)) {
                     if (emittedHere >= MAX_TARGETS_PER_SITE) { capped++; break outer; }
                     if (emitted.add(site.fromMethodFqn() + "#" + impl.fqn())) {
                         batch.overrides.add(new OverridesEdge(site.fromMethodFqn(), impl.fqn()));
@@ -284,9 +280,57 @@ public class DynamicBindingResolver implements BoundaryResolver {
         }
 
         System.out.printf("[DynamicBindingResolver] dispatch sites=%d resolved=%d edges=%d "
-                + "viaOuterInstance=%d%s%n",
-            selfCalls.size(), sitesResolved, emitted.size(), chainHits,
+                + "viaOuterInstance=%d leafSkips=%d distinctTargets=%d in %dms%s%n",
+            selfCalls.size(), sitesResolved, emitted.size(), chainHits, leafSkips,
+            implementationCache.size(), (System.nanoTime() - started) / 1_000_000L,
             capped > 0 ? "  (capped " + capped + " site(s) at " + MAX_TARGETS_PER_SITE + ")" : "");
+    }
+
+    // ── Memoization ──────────────────────────────────────────────────────
+    //
+    // afterAll used to recompute everything per call site: for each of ~28k sites it walked
+    // every concrete descendant of the base and, for each, breadth-first up the hierarchy,
+    // re-reading the index and re-parsing method FQNs at every step. On the ADMP repo that was
+    // 72 minutes for 2,898 edges. None of that work depends on the site — only on the class
+    // and method involved — so it is cached at each of the three levels it repeats.
+    //
+    // afterAll runs once, on one thread, after the index is frozen, so plain HashMaps suffice.
+
+    /** (base, static target) → override implementations that can run instead of it. */
+    private final Map<String, List<DeclaredMethod>> implementationCache = new HashMap<>();
+    /** (runtime type, static target) → the implementation that runs; {@link #NONE} if none. */
+    private final Map<String, DeclaredMethod> mostDerivedCache = new HashMap<>();
+    /** owner#name → declarations, so each FQN is parsed once rather than once per lookup. */
+    private final Map<String, List<DeclaredMethod>> declarationCache = new HashMap<>();
+    /** Null stand-in for mostDerivedCache, since HashMap cannot tell "cached null" from absent. */
+    private static final DeclaredMethod NONE = new DeclaredMethod("", "", "", List.of(), false);
+
+    /**
+     * Distinct implementations other than {@code staticTarget} itself that a call bound to it
+     * with receiver {@code base} can land on at runtime: one per concrete runtime type at or
+     * below {@code base}, deduplicated. The statically bound target is excluded because it is
+     * already a plain CALLS edge from Pass 2; only overrides add information.
+     */
+    private List<DeclaredMethod> implementationsFor(String base, DeclaredMethod staticTarget) {
+        String key = base + "|" + staticTarget.fqn();
+        List<DeclaredMethod> cached = implementationCache.get(key);
+        if (cached != null) return cached;
+
+        Set<String> runtimeTypes = new LinkedHashSet<>();
+        if (isConcrete(base)) runtimeTypes.add(base);
+        runtimeTypes.addAll(index.transitiveDescendants(base));
+
+        LinkedHashSet<String> seenImpls = new LinkedHashSet<>();
+        List<DeclaredMethod> impls = new ArrayList<>(2);
+        for (String runtimeType : runtimeTypes) {
+            if (!isConcrete(runtimeType)) continue;
+            DeclaredMethod impl = mostDerivedImplementation(runtimeType, staticTarget);
+            if (impl == null || impl.fqn().equals(staticTarget.fqn())) continue;
+            if (seenImpls.add(impl.fqn())) impls.add(impl);
+        }
+        List<DeclaredMethod> result = List.copyOf(impls);
+        implementationCache.put(key, result);
+        return result;
     }
 
     /** Instantiable classes are the only ones that contribute a runtime type. */
@@ -297,16 +341,25 @@ public class DynamicBindingResolver implements BoundaryResolver {
 
     /** Declarations of {@code simpleName} on exactly this class, read back from the index. */
     private List<DeclaredMethod> declarationsOn(String ownerFqn, String simpleName) {
+        String key = ownerFqn + "#" + simpleName;
+        List<DeclaredMethod> cached = declarationCache.get(key);
+        if (cached != null) return cached;
         List<GlobalIndex.MethodSig> sigs = index.methodsOn(ownerFqn, simpleName);
-        if (sigs.isEmpty()) return List.of();
-        List<DeclaredMethod> out = new ArrayList<>(sigs.size());
-        for (GlobalIndex.MethodSig sig : sigs) {
-            if (sig.isConstructor()) continue;
-            boolean virtual = !sig.isStatic() && !nonDispatchable.contains(sig.fqn());
-            out.add(new DeclaredMethod(sig.fqn(), sig.ownerFqn(), sig.simpleName(),
-                paramTypesOfFqn(sig.fqn()), virtual));
+        List<DeclaredMethod> result;
+        if (sigs.isEmpty()) {
+            result = List.of();
+        } else {
+            List<DeclaredMethod> out = new ArrayList<>(sigs.size());
+            for (GlobalIndex.MethodSig sig : sigs) {
+                if (sig.isConstructor()) continue;
+                boolean virtual = !sig.isStatic() && !nonDispatchable.contains(sig.fqn());
+                out.add(new DeclaredMethod(sig.fqn(), sig.ownerFqn(), sig.simpleName(),
+                    paramTypesOfFqn(sig.fqn()), virtual));
+            }
+            result = List.copyOf(out);
         }
-        return out;
+        declarationCache.put(key, result);
+        return result;
     }
 
     /**
@@ -406,6 +459,18 @@ public class DynamicBindingResolver implements BoundaryResolver {
      * returns an unordered set and cannot answer "nearest", which is the whole question here.
      */
     private DeclaredMethod mostDerivedImplementation(String runtimeType, DeclaredMethod target) {
+        // Shared across bases: a call in WorkFlowCommitListener and one in
+        // WorkFlowBulkCommitListener to the same target ask the same question of the same
+        // concrete subclasses.
+        String key = runtimeType + "|" + target.fqn();
+        DeclaredMethod cached = mostDerivedCache.get(key);
+        if (cached != null) return cached == NONE ? null : cached;
+        DeclaredMethod found = walkUpForImplementation(runtimeType, target);
+        mostDerivedCache.put(key, found == null ? NONE : found);
+        return found;
+    }
+
+    private DeclaredMethod walkUpForImplementation(String runtimeType, DeclaredMethod target) {
         Deque<String> queue = new ArrayDeque<>();
         Set<String> seen = new HashSet<>();
         queue.add(runtimeType);
