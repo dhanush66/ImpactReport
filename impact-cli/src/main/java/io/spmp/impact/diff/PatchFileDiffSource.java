@@ -55,7 +55,12 @@ public final class PatchFileDiffSource {
             if (!accept.test(pathForFilter)) continue;
 
             List<int[]> hunks = new ArrayList<>();
-            if (fh.getChangeType() != FileHeader.ChangeType.DELETE) {
+            // Binary entries ("Binary files a/x.png and b/x.png differ") and pure mode/rename
+            // headers carry no text hunks: JGit leaves FileHeader.hunks null for them and
+            // toEditList() then throws NPE. They have no line ranges, so emit them with none.
+            if (fh.getChangeType() != FileHeader.ChangeType.DELETE
+                && fh.getPatchType() == FileHeader.PatchType.UNIFIED
+                && !fh.getHunks().isEmpty()) {
                 EditList edits = fh.toEditList();
                 for (Edit e : edits) {
                     int startB = e.getBeginB() + 1;

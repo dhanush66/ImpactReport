@@ -6,6 +6,7 @@ import com.github.javaparser.ast.body.ClassOrInterfaceDeclaration;
 import com.github.javaparser.ast.body.FieldDeclaration;
 import com.github.javaparser.ast.body.MethodDeclaration;
 import com.github.javaparser.ast.body.Parameter;
+import com.github.javaparser.ast.body.TypeDeclaration;
 import com.github.javaparser.ast.body.VariableDeclarator;
 import com.github.javaparser.ast.expr.ArrayAccessExpr;
 import com.github.javaparser.ast.expr.ArrayCreationExpr;
@@ -37,9 +38,11 @@ import io.spmp.impact.model.GraphEdges.CallEdge;
 import java.nio.file.Path;
 import java.util.ArrayDeque;
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.Deque;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.IdentityHashMap;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
@@ -73,9 +76,14 @@ import java.util.concurrent.ConcurrentLinkedQueue;
  *   Class dp = Class.forName(this.domainSpecificDataProviderClass);   // 4. newInstance +
  *   IDataProvider p = (IDataProvider) dp.newInstance();               //    interface cast
  *   p.setDefaultValue(a, b, c, d, e, f);
+ *
+ *   FillDataModel s = (FillDataModel) Class.forName(name).newInstance();   // 5. instance passed
+ *   setDataModel(params, model, s);                                         //    on as an argument
+ *     … void setDataModel(…, FillDataModel s) { s.fillTableDataModel(…); }
  * </pre>
  * Shape 4 matters most: without it {@code p.setDefaultValue(...)} resolves only to the
- * <em>interface</em> declaration, never the concrete implementation.
+ * <em>interface</em> declaration, never the concrete implementation. Shape 5 is the same
+ * dispatch one call further away; the edge is emitted from the callee, where the call is made.
  *
  * <h2>Table-backed targets</h2>
  * Only 140 of the 451 sites pass a literal; 311 pass an expression, and for many the value is
@@ -136,6 +144,19 @@ public class ReflectionResolver implements BoundaryResolver {
                                   int arity, List<String> paramTypes, String shape) {}
 
     private final ConcurrentLinkedQueue<ReflectiveCall> pending = new ConcurrentLinkedQueue<>();
+
+    /** Max hand-offs followed when a reflective instance is passed on as an argument. */
+    private static final int MAX_PARAM_HOPS = 3;
+
+    /**
+     * A call made, in some callee, on the parameter that received a reflectively-created
+     * instance (shape 5). The callee's FQN is matched against the index in afterAll.
+     */
+    private record ParamDispatch(String calleeOwnerFqn, String calleeName,
+                                 List<String> calleeParamTypes, List<String> instanceOwners,
+                                 String simpleName, int arity, List<String> argTypes) {}
+
+    private final ConcurrentLinkedQueue<ParamDispatch> paramDispatches = new ConcurrentLinkedQueue<>();
 
     /** {@code Class.forName(expr)} sites whose argument is not a resolvable class name. */
     private final ConcurrentLinkedQueue<String> unresolvedTargets = new ConcurrentLinkedQueue<>();
@@ -230,6 +251,121 @@ public class ReflectionResolver implements BoundaryResolver {
                     mc.getArguments().size(), argTypes, "reflect-instance"));
             }
         }
+
+        // ── Phase 4: the instance handed on to another method as an argument ──
+        //   FillDataModel s = (FillDataModel) Class.forName(name).newInstance();
+        //   setDataModel(params, model, s);     // s.fillTableDataModel(..) runs in there
+        // Phase 3 (b) only sees calls in THIS body, so every call made on the parameter inside
+        // the callee resolved to the interface method alone, never to the implementation.
+        if (instanceVars.isEmpty()) return;
+        Node classScope = enclosingClassOf(md);
+        for (MethodCallExpr mc : md.findAll(MethodCallExpr.class)) {
+            for (int i = 0; i < mc.getArguments().size(); i++) {
+                List<String> owners = instanceVarOf(mc.getArgument(i), instanceVars);
+                if (owners != null) {
+                    followIntoCallee(mc, i, owners, classScope, 1,
+                        Collections.newSetFromMap(new IdentityHashMap<>()));
+                }
+            }
+        }
+    }
+
+    /**
+     * Records every call made on the parameter that receives a reflectively-created instance,
+     * following the parameter on through up to {@link #MAX_PARAM_HOPS} further hand-offs.
+     *
+     * <p>The callee's own FQN is not built here: Pass 1 derives it from import-resolved
+     * parameter types, so it is matched against the index in {@link #afterAll} instead — see
+     * {@link #calleeFqnOf}.
+     */
+    private void followIntoCallee(MethodCallExpr call, int argIndex, List<String> owners,
+                                  Node classScope, int hop, Set<MethodDeclaration> seen) {
+        MethodDeclaration callee = declarationOf(call, classScope);
+        if (callee == null || !seen.add(callee)) return;
+        // declarationOf falls back to a search by name alone, so confirm the overload by arity.
+        if (callee.getParameters().size() != call.getArguments().size()) return;
+        String calleeOwner = ownerFqnOf(callee);
+        if (calleeOwner == null) return;
+        String param = callee.getParameter(argIndex).getNameAsString();
+        // Reassigned, the parameter may no longer hold the reflective instance.
+        if (isReassigned(param, callee)) return;
+
+        List<String> calleeParamTypes = new ArrayList<>();
+        for (Parameter p : callee.getParameters()) {
+            calleeParamTypes.add(simpleNameOfType(p.getType().asString()));
+        }
+        Node calleeClass = enclosingClassOf(callee);
+        for (MethodCallExpr inner : callee.findAll(MethodCallExpr.class)) {
+            if (inner.getScope().isPresent()
+                && unwrap(inner.getScope().get()) instanceof NameExpr ne
+                && ne.getNameAsString().equals(param)) {
+                paramDispatches.add(new ParamDispatch(calleeOwner, callee.getNameAsString(),
+                    calleeParamTypes, owners, inner.getNameAsString(),
+                    inner.getArguments().size(), resolvedArgumentTypes(inner.getArguments())));
+            }
+            if (hop >= MAX_PARAM_HOPS) continue;
+            for (int i = 0; i < inner.getArguments().size(); i++) {
+                Expression a = unwrap(inner.getArgument(i));
+                if (a instanceof NameExpr an && an.getNameAsString().equals(param)) {
+                    followIntoCallee(inner, i, owners, calleeClass, hop + 1, seen);
+                }
+            }
+        }
+    }
+
+    /** If {@code arg} is a tracked instance variable, its candidate classes. */
+    private static List<String> instanceVarOf(Expression arg, Map<String, List<String>> instanceVars) {
+        return unwrap(arg) instanceof NameExpr ne ? instanceVars.get(ne.getNameAsString()) : null;
+    }
+
+    private static boolean isReassigned(String name, MethodDeclaration md) {
+        for (AssignExpr ae : md.findAll(AssignExpr.class)) {
+            if (unwrap(ae.getTarget()) instanceof NameExpr ne && ne.getNameAsString().equals(name)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /** FQN of the type declaring {@code md}, as Pass 1 names it. */
+    private static String ownerFqnOf(MethodDeclaration md) {
+        return md.findAncestor(TypeDeclaration.class)
+                 .flatMap(td -> ((TypeDeclaration<?>) td).getFullyQualifiedName())
+                 .orElse(null);
+    }
+
+    /** Turns each {@link ParamDispatch} into reflective calls now that the index is frozen. */
+    private int resolveParamDispatches() {
+        int unmatched = 0;
+        for (ParamDispatch pd : paramDispatches) {
+            String calleeFqn = calleeFqnOf(pd);
+            if (calleeFqn == null) { unmatched++; continue; }
+            for (String owner : pd.instanceOwners()) {
+                pending.add(new ReflectiveCall(calleeFqn, owner, pd.simpleName(), pd.arity(),
+                    pd.argTypes(), "reflect-instance-param"));
+            }
+        }
+        return unmatched;
+    }
+
+    /**
+     * The callee's Pass-1 FQN: same owner, name and arity, with parameter types that agree.
+     * When the FQN's parameter list cannot be split back to the right count (a comma inside
+     * a generic argument), arity alone decides.
+     */
+    private String calleeFqnOf(ParamDispatch pd) {
+        int arity = pd.calleeParamTypes().size();
+        String byArity = null;
+        for (MethodSig cand : methodsOn(pd.calleeOwnerFqn(), pd.calleeName())) {
+            if (cand.paramCount() != arity) continue;
+            List<String> declared = paramTypesOf(cand.fqn());
+            if (declared.size() != arity) {
+                if (byArity == null) byArity = cand.fqn();
+                continue;
+            }
+            if (typesCompatible(pd.calleeParamTypes(), declared)) return cand.fqn();
+        }
+        return byArity;
     }
 
     /**
@@ -277,6 +413,7 @@ public class ReflectionResolver implements BoundaryResolver {
                 + pending.size() + " reflective call(s) dropped.");
             return;
         }
+        int unmatchedCallees = resolveParamDispatches();
 
         Set<String> emitted = new HashSet<>();
         int exact = 0, byTypes = 0, inherited = 0, placeholder = 0;
@@ -336,6 +473,9 @@ public class ReflectionResolver implements BoundaryResolver {
             pending.size(), emitted.size(), exact, byTypes, inherited, placeholder,
             unresolvedTargets.size());
         System.out.println("[ReflectionResolver] by shape: " + byShape);
+        System.out.printf("[ReflectionResolver] instance passed as argument: %d call(s) on the "
+            + "parameter, %d with callee not found in the index%n",
+            paramDispatches.size(), unmatchedCallees);
         if (!tables.isEmpty()) {
             System.out.println("[ReflectionResolver] table seed data: " + tables.stats());
         }
