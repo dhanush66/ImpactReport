@@ -76,6 +76,20 @@ public final class GlobalIndex {
      */
     private Map<String, List<String>> childrenByParent = Map.of();
 
+    /**
+     * Class -> every ancestor JavaParser's symbol solver resolved for it, transitively.
+     * Written by Pass 1 workers via {@link #recordResolvedAncestors}, while each CU still has
+     * its solver attached; inverted into {@link #resolvedDescendantsByAncestor} at freeze.
+     */
+    private final Map<String, Set<String>> resolvedAncestorsByClass = new ConcurrentHashMap<>();
+
+    /**
+     * Ancestor -> every class JavaParser resolved as deriving from it, at any depth. The
+     * solver-backed counterpart of walking {@link #childrenByParent}; see
+     * {@link #transitiveDescendants} for why both are used.
+     */
+    private Map<String, Set<String>> resolvedDescendantsByAncestor = Map.of();
+
     // Memoized hierarchy walks. Built lazily on first lookup in Pass 2.
     private final Map<String, Set<String>> ancestorCache = new ConcurrentHashMap<>();
     private final Map<String, Set<String>> descendantCache = new ConcurrentHashMap<>();
@@ -133,6 +147,17 @@ public final class GlobalIndex {
     }
 
     /**
+     * Records every ancestor JavaParser resolved for {@code classFqn} — the full transitive set,
+     * not just the declared {@code extends}/{@code implements} clause. Called from Pass 1 workers,
+     * so the map is concurrent.
+     */
+    public void recordResolvedAncestors(String classFqn, Set<String> ancestorFqns) {
+        if (frozen) throw new IllegalStateException("GlobalIndex frozen");
+        if (classFqn == null || ancestorFqns == null || ancestorFqns.isEmpty()) return;
+        resolvedAncestorsByClass.put(classFqn, Set.copyOf(ancestorFqns));
+    }
+
+    /**
      * Freeze the indices to immutable maps. After this, build methods throw and read
      * methods are lock-free + inline-friendly. Call once between Pass 1a and Pass 2.
      */
@@ -162,6 +187,15 @@ public final class GlobalIndex {
         Map<String, List<String>> cFrozen = new HashMap<>(inverted.size());
         inverted.forEach((k, v) -> cFrozen.put(k, List.copyOf(v)));
         childrenByParent = Map.copyOf(cFrozen);
+
+        // Invert the solver-resolved ancestry. Each class's set is already transitive, so one
+        // pass yields every descendant of every ancestor with no further walking.
+        Map<String, Set<String>> rInverted = new HashMap<>();
+        resolvedAncestorsByClass.forEach((cls, ancestors) ->
+            ancestors.forEach(a -> rInverted.computeIfAbsent(a, k -> new HashSet<>()).add(cls)));
+        Map<String, Set<String>> rFrozen = new HashMap<>(rInverted.size());
+        rInverted.forEach((k, v) -> rFrozen.put(k, Set.copyOf(v)));
+        resolvedDescendantsByAncestor = Map.copyOf(rFrozen);
 
         frozen = true;
     }
@@ -236,9 +270,21 @@ public final class GlobalIndex {
     }
 
     /**
-     * Every class transitively below {@code parentFqn}. The downward counterpart of
-     * {@link #transitiveAncestors}, and the set virtual dispatch needs: a call written
+     * Every class transitively below {@code parentFqn}, at any depth. The downward counterpart
+     * of {@link #transitiveAncestors}, and the set virtual dispatch needs: a call written
      * against a supertype can land on any of these at runtime.
+     *
+     * <p>The union of two sources, because each covers a gap in the other:
+     * <ul>
+     *   <li><b>JavaParser-resolved ancestry</b> ({@link #recordResolvedAncestors}). Each class's
+     *       full ancestor set as the symbol solver sees it, so links that pass THROUGH a jar
+     *       class are kept — a project class implementing a project interface via a library
+     *       base class is a descendant of that interface even though the library class's own
+     *       parents are never recorded as edges.</li>
+     *   <li><b>Recorded {@code extends}/{@code implements} edges</b>, walked breadth-first down
+     *       {@link #childrenByParent}. Still needed for classes the solver could not resolve at
+     *       all (files parsed without a solver, or a class whose resolve() failed outright).</li>
+     * </ul>
      *
      * <p>Memoized and cycle-safe in the same shape as the ancestor walk. The result excludes
      * {@code parentFqn} itself, so a caller that also wants the declaring class must add it.
@@ -247,7 +293,8 @@ public final class GlobalIndex {
         if (parentFqn == null) return Set.of();
         Set<String> cached = descendantCache.get(parentFqn);
         if (cached != null) return cached;
-        LinkedHashSet<String> out = new LinkedHashSet<>();
+        LinkedHashSet<String> out = new LinkedHashSet<>(
+            resolvedDescendantsByAncestor.getOrDefault(parentFqn, Set.of()));
         ArrayDeque<String> queue = new ArrayDeque<>(directChildren(parentFqn));
         Set<String> visited = new HashSet<>();
         while (!queue.isEmpty()) {
@@ -258,6 +305,7 @@ public final class GlobalIndex {
                 if (!visited.contains(cc)) queue.add(cc);
             }
         }
+        out.remove(parentFqn);
         Set<String> result = Set.copyOf(out);
         descendantCache.put(parentFqn, result);
         return result;

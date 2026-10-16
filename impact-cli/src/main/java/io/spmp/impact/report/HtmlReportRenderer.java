@@ -1,5 +1,6 @@
 package io.spmp.impact.report;
 
+import freemarker.core.HTMLOutputFormat;
 import freemarker.template.Configuration;
 import freemarker.template.Template;
 import freemarker.template.TemplateExceptionHandler;
@@ -30,6 +31,11 @@ public final class HtmlReportRenderer {
         Configuration cfg = new Configuration(Configuration.VERSION_2_3_32);
         cfg.setClassForTemplateLoading(HtmlReportRenderer.class, "/templates");
         cfg.setDefaultEncoding("UTF-8");
+        // Auto-escape every ${...} as HTML. The template is report.ftl (not .ftlh), so FreeMarker
+        // would otherwise emit values raw — and the values are Java FQNs: a generic parameter like
+        // HashSet<java.lang.String> was parsed by the browser as a <java.lang.String> tag and
+        // vanished from the page. All interpolated values are plain text, none carry markup.
+        cfg.setOutputFormat(HTMLOutputFormat.INSTANCE);
         cfg.setTemplateExceptionHandler(TemplateExceptionHandler.RETHROW_HANDLER);
         cfg.setLogTemplateExceptions(false);
         cfg.setWrapUncheckedExceptions(true);

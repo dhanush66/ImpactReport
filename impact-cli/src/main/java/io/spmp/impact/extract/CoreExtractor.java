@@ -15,6 +15,8 @@ import com.github.javaparser.ast.type.ClassOrInterfaceType;
 import com.github.javaparser.ast.type.Type;
 import com.github.javaparser.resolution.declarations.ResolvedMethodDeclaration;
 import com.github.javaparser.resolution.declarations.ResolvedConstructorDeclaration;
+import com.github.javaparser.resolution.declarations.ResolvedReferenceTypeDeclaration;
+import com.github.javaparser.resolution.types.ResolvedReferenceType;
 import com.github.javaparser.resolution.types.ResolvedType;
 
 import io.spmp.impact.extract.JavaProjectParser.ParsedFile;
@@ -34,9 +36,11 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.MessageDigest;
 import java.security.NoSuchAlgorithmException;
+import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
+import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
@@ -416,6 +420,50 @@ public class CoreExtractor {
     }
 
     /** Recursive type walker for Pass 1. Emits decls + collects body sites. */
+    /** Ceiling on ancestor-walk steps; real hierarchies here are well under 30 deep. */
+    private static final int MAX_ANCESTOR_STEPS = 200;
+
+    /**
+     * Every ancestor of {@code td} as JavaParser's symbol solver resolves it — the whole chain
+     * up to the root, not just the declared {@code extends}/{@code implements} clause. Feeds
+     * {@link GlobalIndex#recordResolvedAncestors}, which is inverted into the descendant sets.
+     *
+     * <p>Walked by hand with {@code getAncestors(true)} instead of calling
+     * {@code getAllAncestors()}. The {@code true} accepts an incomplete list, so an ancestor
+     * the solver cannot resolve is skipped and the walk continues through the rest;
+     * {@code getAllAncestors()} throws on the first one, and a single missing library class
+     * would cost the class its entire ancestry.
+     *
+     * <p>{@code java.lang.Object} is left out: every class has it, so it would make Object's
+     * descendant set the whole repo for no benefit. Returns an empty set when the class cannot
+     * be resolved at all; the recorded {@code extends}/{@code implements} edges still cover it.
+     */
+    private static Set<String> resolvedAncestorsOf(TypeDeclaration<?> td) {
+        LinkedHashSet<String> ancestors = new LinkedHashSet<>();
+        try {
+            ArrayDeque<ResolvedReferenceTypeDeclaration> queue = new ArrayDeque<>();
+            queue.add(td.resolve());
+            int steps = 0;
+            while (!queue.isEmpty() && steps++ < MAX_ANCESTOR_STEPS) {
+                ResolvedReferenceTypeDeclaration current = queue.poll();
+                List<ResolvedReferenceType> parents;
+                try {
+                    parents = current.getAncestors(true);
+                } catch (Throwable t) {
+                    continue;                       // this branch is unresolvable; keep the others
+                }
+                for (ResolvedReferenceType parent : parents) {
+                    String name = parent.getQualifiedName();
+                    if ("java.lang.Object".equals(name) || !ancestors.add(name)) continue;
+                    parent.getTypeDeclaration().ifPresent(queue::add);
+                }
+            }
+        } catch (Throwable t) {
+            // No solver on this CU, or the class itself would not resolve.
+        }
+        return ancestors;
+    }
+
     private void walkTypeForPass1(TypeDeclaration<?> td, String pkg, String filePath,
                                   ExtractionBatch local, FileImports imports) {
         String simple = td.getNameAsString();
@@ -480,6 +528,7 @@ public class CoreExtractor {
         local.classes.add(classNode);
         local.classToFile.add(new ClassFileEdge(fqn, filePath));
         index.recordClass(classNode);
+        index.recordResolvedAncestors(fqn, resolvedAncestorsOf(td));
 
         // Fields. For `static final` fields with a literal initializer (Long / Integer /
         // String / Boolean), capture the constant value so the post-ingest

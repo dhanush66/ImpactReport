@@ -2181,27 +2181,33 @@ public class SliceExecutor {
         }
 
         if (!fuzzyKeys.isEmpty()) {
-            // For each (owner, name, paramCount), match candidate :Methods and pick those whose
-            // FQN's "(...)" payload has the same comma-separated-parts count. Empty payload = 0 params.
+            // For each (owner, name, paramCount), fetch every candidate :Method by owner + name
+            // and keep those whose parameter count matches.
+            //
+            // The count is taken here in Java with countTopLevelParams — the same generic-aware
+            // counter used for the input side — NOT in Cypher. It used to be computed in Cypher
+            // as size(split(payload, ',')), which also counts the commas inside type arguments:
+            // fetchPasswordFromCreateUser(java.util.Map<java.lang.Long, java.lang.String>,
+            // java.util.Map<java.lang.String, java.lang.String>) came out as 4 parameters against
+            // the input's 2, so the method reconciled to nothing and the report showed no APIs or
+            // schedules for it, although 94 entry points reach it. Every graph method with a
+            // multi-argument generic parameter was invisible to the fuzzy match the same way.
             try (CResult r = writer.session().run(
                 "UNWIND $keys AS k " +
                 "MATCH (m:Method {owner_fqn: k.owner, simple_name: k.name}) " +
-                // The param-count check is done in Cypher to keep the round-trip count low.
-                // We compute it by scanning the substring between '(' and ')' in m.fqn.
-                "WITH k, m, " +
-                "     CASE WHEN m.fqn ENDS WITH '()' THEN 0 " +
-                "          ELSE size(split(substring(m.fqn, " +
-                "                          size(split(m.fqn, '(')[0]) + 1, " +
-                "                          size(m.fqn) - size(split(m.fqn, '(')[0]) - 2), ',')) " +
-                "     END AS pc " +
-                "WHERE pc = k.paramCount " +
-                "RETURN k.key AS key, collect(DISTINCT m.fqn) AS fqns",
+                "RETURN k.key AS key, k.paramCount AS paramCount, collect(DISTINCT m.fqn) AS fqns",
                 Map.of("keys", fuzzyKeys))) {
                 while (r.hasNext()) {
                     CRecord rec = r.next();
                     String key = rec.get("key").asString();
+                    int paramCount = rec.get("paramCount").asInt();
                     List<String> fqns = rec.get("fqns").asList(CValue::asString).stream()
-                        .filter(s -> s != null && !s.isEmpty()).collect(Collectors.toList());
+                        .filter(s -> s != null && !s.isEmpty())
+                        .filter(s -> {
+                            FqnParts p = parseFqnParts(s);
+                            return p != null && p.paramCount() == paramCount;
+                        })
+                        .collect(Collectors.toList());
                     String input = fuzzyKeyToInput.get(key);
                     if (input != null) out.put(input, fqns);
                 }

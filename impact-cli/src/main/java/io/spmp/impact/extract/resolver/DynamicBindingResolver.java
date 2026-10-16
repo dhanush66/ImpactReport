@@ -235,7 +235,7 @@ public class DynamicBindingResolver implements BoundaryResolver {
 
         long started = System.nanoTime();
         Set<String> emitted = new HashSet<>();
-        int sitesResolved = 0, capped = 0, chainHits = 0, leafSkips = 0;
+        int sitesResolved = 0, capped = 0, chainHits = 0, leafSkips = 0, descendantOnly = 0;
         for (BodyCollector.CallSite site : selfCalls) {
             // Walk the receiver chain innermost-first and take the first class in which the
             // name is visible. That is the dispatch base, and the reason an unqualified call
@@ -249,7 +249,31 @@ public class DynamicBindingResolver implements BoundaryResolver {
                 staticTargets = visibleMethods(candidate, site.simpleName(), site.argTypes());
                 if (!staticTargets.isEmpty()) { base = candidate; break; }
             }
-            if (base == null) continue;                     // not a method of this hierarchy
+            if (base == null) {
+                // No declaration on the receiver or anything above it in the index. That does not
+                // mean nothing runs: the declaration is usually in a library superclass or
+                // interface — jar classes carry no methods in the index — while the project's
+                // subclasses implement it. So search downward instead: the first receiver in the
+                // chain whose descendants implement the call becomes the dispatch base.
+                for (String candidate : chain) {
+                    List<DeclaredMethod> impls =
+                        descendantImplementations(candidate, site.simpleName(), site.argTypes());
+                    if (impls.isEmpty()) continue;
+                    int emittedHere = 0;
+                    boolean any = false;
+                    for (DeclaredMethod impl : impls) {
+                        if (emittedHere >= MAX_TARGETS_PER_SITE) { capped++; break; }
+                        if (emitted.add(site.fromMethodFqn() + "#" + impl.fqn())) {
+                            batch.overrides.add(new OverridesEdge(site.fromMethodFqn(), impl.fqn()));
+                            emittedHere++;
+                            any = true;
+                        }
+                    }
+                    if (any) { sitesResolved++; descendantOnly++; }
+                    break;
+                }
+                continue;
+            }
             if (!base.equals(chain.get(0))) chainHits++;
 
             // A base with no descendants cannot dispatch anywhere new: every runtime type is the
@@ -280,8 +304,8 @@ public class DynamicBindingResolver implements BoundaryResolver {
         }
 
         System.out.printf("[DynamicBindingResolver] dispatch sites=%d resolved=%d edges=%d "
-                + "viaOuterInstance=%d leafSkips=%d distinctTargets=%d in %dms%s%n",
-            selfCalls.size(), sitesResolved, emitted.size(), chainHits, leafSkips,
+                + "viaOuterInstance=%d viaDescendantsOnly=%d leafSkips=%d distinctTargets=%d in %dms%s%n",
+            selfCalls.size(), sitesResolved, emitted.size(), chainHits, descendantOnly, leafSkips,
             implementationCache.size(), (System.nanoTime() - started) / 1_000_000L,
             capped > 0 ? "  (capped " + capped + " site(s) at " + MAX_TARGETS_PER_SITE + ")" : "");
     }
@@ -298,6 +322,91 @@ public class DynamicBindingResolver implements BoundaryResolver {
 
     /** (base, static target) → override implementations that can run instead of it. */
     private final Map<String, List<DeclaredMethod>> implementationCache = new HashMap<>();
+    /** (receiver, name, param types) → implementations found by searching downward only. */
+    private final Map<String, List<DeclaredMethod>> descendantImplCache = new HashMap<>();
+
+    /**
+     * Implementations of a call whose declaration is NOT visible on {@code receiver} or anything
+     * above it in the index — typically because it is declared on a library superclass or
+     * interface, and jar classes carry no methods in the index.
+     *
+     * <p>Matches declarations in the receiver's descendants by name and parameter types (exact
+     * first, arity as fallback — the same two sweeps as {@link #visibleMethods}). Then, for each
+     * concrete runtime type at or below {@code receiver}, keeps only the nearest matching
+     * declaration walking up from it: that is the one that runs for an instance of that type.
+     * A subclass that inherits the method from a closer ancestor therefore contributes that
+     * ancestor's implementation, not a deeper one it cannot reach.
+     *
+     * <p>Only dispatchable declarations count: static, private, final and abstract ones are
+     * never a runtime target.
+     */
+    private List<DeclaredMethod> descendantImplementations(String receiver, String simpleName,
+                                                           List<String> paramTypes) {
+        String key = receiver + "|" + simpleName + "|" + paramTypes;
+        List<DeclaredMethod> cached = descendantImplCache.get(key);
+        if (cached != null) return cached;
+
+        Set<String> descendants = index.transitiveDescendants(receiver);
+        List<DeclaredMethod> result = List.of();
+        if (!descendants.isEmpty()) {
+            Map<String, DeclaredMethod> byOwner = matchingIn(descendants, simpleName, paramTypes, true);
+            if (byOwner.isEmpty()) byOwner = matchingIn(descendants, simpleName, paramTypes, false);
+            if (!byOwner.isEmpty()) {
+                Set<String> runtimeTypes = new LinkedHashSet<>();
+                if (isConcrete(receiver)) runtimeTypes.add(receiver);
+                runtimeTypes.addAll(descendants);
+
+                LinkedHashSet<String> seen = new LinkedHashSet<>();
+                List<DeclaredMethod> impls = new ArrayList<>(2);
+                for (String runtimeType : runtimeTypes) {
+                    if (!isConcrete(runtimeType)) continue;
+                    DeclaredMethod nearest = nearestAmong(runtimeType, byOwner, receiver);
+                    if (nearest != null && seen.add(nearest.fqn())) impls.add(nearest);
+                }
+                result = List.copyOf(impls);
+            }
+        }
+        descendantImplCache.put(key, result);
+        return result;
+    }
+
+    /** First dispatchable declaration of the call per owning class among {@code classes}. */
+    private Map<String, DeclaredMethod> matchingIn(Set<String> classes, String simpleName,
+                                                   List<String> paramTypes, boolean matchTypes) {
+        Map<String, DeclaredMethod> byOwner = new HashMap<>();
+        for (String cls : classes) {
+            for (DeclaredMethod m : declarationsOn(cls, simpleName)) {
+                if (!m.virtual()) continue;
+                if (m.paramTypes().size() != paramTypes.size()) continue;
+                if (matchTypes && !typesAccept(m.paramTypes(), paramTypes)) continue;
+                byOwner.putIfAbsent(cls, m);
+            }
+        }
+        return byOwner;
+    }
+
+    /**
+     * The declaration in {@code byOwner} nearest to {@code runtimeType}, walking up breadth-first
+     * through direct parents and stopping at {@code ceiling} — the matches all live below it, so
+     * nothing above can be one.
+     */
+    private DeclaredMethod nearestAmong(String runtimeType, Map<String, DeclaredMethod> byOwner,
+                                        String ceiling) {
+        Deque<String> queue = new ArrayDeque<>();
+        Set<String> seen = new HashSet<>();
+        queue.add(runtimeType);
+        seen.add(runtimeType);
+        while (!queue.isEmpty()) {
+            String cls = queue.poll();
+            DeclaredMethod hit = byOwner.get(cls);
+            if (hit != null) return hit;
+            if (cls.equals(ceiling)) continue;
+            for (String parent : index.directParents(cls)) {
+                if (seen.add(parent)) queue.add(parent);
+            }
+        }
+        return null;
+    }
     /** (runtime type, static target) → the implementation that runs; {@link #NONE} if none. */
     private final Map<String, DeclaredMethod> mostDerivedCache = new HashMap<>();
     /** owner#name → declarations, so each FQN is parsed once rather than once per lookup. */

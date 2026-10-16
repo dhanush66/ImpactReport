@@ -44,8 +44,19 @@ public final class CypherQueries {
         """;
 
     /**
-     * One breadth-first hop backwards along :CALLS / :STARTS_THREAD, deduplicated against
-     * everything already seen.
+     * One breadth-first hop backwards along :CALLS / :STARTS_THREAD / :OVERRIDES, deduplicated
+     * against everything already seen.
+     *
+     * <p>:OVERRIDES is DynamicBindingResolver's virtual-dispatch edge, pointing from the method
+     * that contains a call through {@code this} to the implementation that runs at runtime —
+     * the same direction as :CALLS, so one pattern covers both. Walking it at EVERY hop is what
+     * catches a dispatch in the middle of a path:
+     * <pre>
+     *   entry -CALLS-> a -OVERRIDES-> impl -CALLS-> changed
+     * </pre>
+     * Expanding only the changed methods' direct dispatchers up front (as
+     * {@code SliceExecutor.expandWithDispatchers} does) cannot see that path, because
+     * {@code impl} is not a changed method.
      *
      * <p>This replaces a {@code [:CALLS|STARTS_THREAD*0..depth]} variable-length pattern,
      * which times out on this graph. The cause is not the size of the answer — it is that a
@@ -63,7 +74,7 @@ public final class CypherQueries {
      */
     private static final String BACKWARD_HOP = """
         UNWIND (CASE WHEN size(frontier) = 0 THEN [null] ELSE frontier END) AS f
-        OPTIONAL MATCH (p:Method)-[:CALLS|STARTS_THREAD]->(f)
+        OPTIONAL MATCH (p:Method)-[:CALLS|STARTS_THREAD|OVERRIDES]->(f)
         WITH fqn, visited, collect(DISTINCT p) AS found
         WITH fqn, visited, [x IN found WHERE x IS NOT NULL AND NOT x IN visited] AS frontier
         WITH fqn, visited + frontier AS visited, frontier
@@ -120,14 +131,12 @@ public final class CypherQueries {
 
     /**
      * Backward reachability — for each changed method, every method that reaches it within
-     * {@code depth} :CALLS / :STARTS_THREAD hops and exposes a REST endpoint, including the
-     * changed method itself when it is the exposed entry point.
+     * {@code depth} :CALLS / :STARTS_THREAD / :OVERRIDES hops and exposes a REST endpoint,
+     * including the changed method itself when it is the exposed entry point.
      *
-     * <p>Shape: <i>call walk → :EXPOSES gate</i>. No :OVERRIDES traversal happens here —
-     * virtual-dispatch coverage comes from {@code SliceExecutor.expandWithOverrideParents},
-     * which adds each changed method's {@code (m)-[:OVERRIDES*1..5]->(parent)} ancestors to
-     * {@code $changed} before this query runs, so callers of a base declaration arrive as
-     * their own rows.
+     * <p>Shape: <i>call walk → :EXPOSES gate</i>. Virtual dispatch is part of the walk itself:
+     * each hop also follows :OVERRIDES (see {@link #BACKWARD_HOP}), so an entry point whose
+     * path to the changed method passes through a dispatch — at any depth — is found.
      */
     public static String backwardEntryPoints(int depth) {
         return backwardWalk(depth) + ENTRY_POINTS_TAIL;
@@ -140,7 +149,7 @@ public final class CypherQueries {
 
     /**
      * Seed + {@code depth} backward hops — the deduplicating equivalent of
-     * {@code [:CALLS|STARTS_THREAD*0..depth]}, which times out on this graph (see
+     * {@code [:CALLS|STARTS_THREAD|OVERRIDES*0..depth]}, which times out on this graph (see
      * {@link #BACKWARD_HOP}).
      *
      * <p>Unrolled because Cypher has no loop construct and this deployment has no APOC —

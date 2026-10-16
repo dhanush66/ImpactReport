@@ -1033,6 +1033,13 @@ public class Neo4jWriter implements AutoCloseable {
         );
     }
 
+    /**
+     * {@code (dispatching method)-[:OVERRIDES]->(implementation that runs)}, as written by
+     * DynamicBindingResolver. Directed on purpose: the backward slice walks it the same way it
+     * walks :CALLS, so the direction is load-bearing. An undirected MERGE leaves the direction
+     * of a newly created edge to Neo4j, and when the reverse edge already exists it matches that
+     * one and never creates the requested edge at all.
+     */
     private void writeOverrides(List<OverridesEdge> edges) {
         List<Map<String, Object>> rows = new ArrayList<>(edges.size());
         for (var e : edges) rows.add(Map.of("from", e.fromMethodFqn(), "to", e.toMethodFqn()));
@@ -1040,7 +1047,7 @@ public class Neo4jWriter implements AutoCloseable {
             "UNWIND $rows AS row " +
             "MERGE (a:Method {fqn: row.from}) " +
             "MERGE (b:Method {fqn: row.to}) " +
-            "MERGE (a)-[:OVERRIDES]-(b)"
+            "MERGE (a)-[:OVERRIDES]->(b)"
         );
     }
 
