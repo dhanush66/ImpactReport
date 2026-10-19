@@ -2,6 +2,8 @@ package io.spmp.impact.web.api;
 
 import io.spmp.impact.cmd.IngestCmd;
 import io.spmp.impact.cmd.IngestCmd.IngestParams;
+import io.spmp.impact.remote.GitSourceCheckout;
+import io.spmp.impact.web.GitConfigStore;
 import io.spmp.impact.web.jobs.JobRegistry;
 import io.spmp.impact.web.jobs.JobState;
 import io.spmp.impact.web.jobs.TeePrintStream;
@@ -21,6 +23,7 @@ import java.nio.file.Path;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 
@@ -30,6 +33,10 @@ import java.util.concurrent.Executors;
  * <ul>
  *   <li>{@code POST /api/v1/ingest} — start an ingest; returns {@code {jobId}}
  *       immediately. Body mirrors the core CLI flags (src, commit, repoId).
+ *       With {@code sourceType = "git"} the source is instead checked out (branch,
+ *       optional SHA) from the repository saved on the Git configuration page
+ *       ({@link GitConfigStore}) into {@code impact.git.workdir/<repoId>} by the job
+ *       worker before ingesting.
  *       Polyglot-root overrides, dependent-repo, incremental, and
  *       unified-symbol-solver flags are CLI-only (see {@code impact ingest --help});
  *       the web pipeline always runs with {@link IngestParams}'s defaults
@@ -57,21 +64,39 @@ public class IngestController {
     @Value("${impact.neo4j.uri}") String neo4jUri;
     @Value("${impact.neo4j.user}") String neo4jUser;
     @Value("${impact.neo4j.pass}") String neo4jPass;
+    @Value("${impact.git.workdir:git-sources}") String gitWorkdir;
 
-    public IngestController(JobRegistry jobs) { this.jobs = jobs; }
+    private final GitConfigStore gitConfig;
 
-    /** Request body for {@code POST /api/v1/ingest}. */
+    /** One lock per git checkout dir: a second ingest must not re-checkout under a running one. */
+    private final Map<Path, Object> checkoutLocks = new ConcurrentHashMap<>();
+
+    public IngestController(JobRegistry jobs, GitConfigStore gitConfig) {
+        this.jobs = jobs;
+        this.gitConfig = gitConfig;
+    }
+
+    /**
+     * Request body for {@code POST /api/v1/ingest}. {@code sourceType} is {@code "local"}
+     * (default — uses {@code srcRoot}) or {@code "git"} (uses branch + optional sha against
+     * the saved git configuration).
+     */
     public record IngestRequest(
         String srcRoot,
         String commit,
-        String repoId
-    ) {}
+        String repoId,
+        String sourceType,
+        String branch,
+        String sha
+    ) {
+        boolean isGit() { return "git".equalsIgnoreCase(sourceType); }
+    }
 
     @PostMapping("/ingest")
     public ResponseEntity<?> ingest(@RequestBody IngestRequest req) {
         // ── Validate request ──
-        if (req == null || req.srcRoot() == null || req.srcRoot().isBlank()) {
-            return ResponseEntity.badRequest().body(Map.of("error", "srcRoot is required"));
+        if (req == null) {
+            return ResponseEntity.badRequest().body(Map.of("error", "request body is required"));
         }
         if (req.repoId() == null || req.repoId().isBlank()) {
             // The pipeline used to default repoId from the source dir name, but that
@@ -79,6 +104,10 @@ public class IngestController {
             // when the path didn't end in a clean segment. Force the caller to choose.
             return ResponseEntity.badRequest()
                 .body(Map.of("error", "repoId is required — pick a short stable identifier (e.g. 'adsm', 'spmp')"));
+        }
+        if (req.isGit()) return ingestFromGit(req);
+        if (req.srcRoot() == null || req.srcRoot().isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "srcRoot is required"));
         }
         Path src = Path.of(req.srcRoot());
         if (!Files.isDirectory(src)) {
@@ -105,8 +134,68 @@ public class IngestController {
         snapshot.put("commit",  req.commit());
         JobState job = jobs.create(JobState.Kind.INGEST, snapshot);
 
-        pool.submit(() -> runJob(job, p));
+        pool.submit(() -> runJob(job, p, null));
+        return accepted(job);
+    }
 
+    /**
+     * Git source mode: validate, then let the worker check out branch/SHA from the saved
+     * repository and ingest the checkout. The token lives only in the {@link GitSourceCheckout}
+     * handed to the worker — it is not put in the job params snapshot, so {@code GET /jobs}
+     * never returns it.
+     */
+    private ResponseEntity<?> ingestFromGit(IngestRequest req) {
+        GitConfigStore.GitConfig cfg = gitConfig.get().orElse(null);
+        if (cfg == null) {
+            return ResponseEntity.badRequest()
+                .body(Map.of("error", "Git credentials are not configured — save them on the Git configuration page first"));
+        }
+        if (req.branch() == null || req.branch().isBlank()) {
+            return ResponseEntity.badRequest().body(Map.of("error", "branch is required"));
+        }
+        String sha = req.sha() == null ? "" : req.sha().trim();
+        if (!sha.isEmpty() && !sha.matches("[0-9a-fA-F]{7,40}")) {
+            return ResponseEntity.badRequest()
+                .body(Map.of("error", "sha must be 7-40 hex characters (leave empty for the branch tip)"));
+        }
+        String repoId = req.repoId().trim();
+        if (!repoId.matches("[A-Za-z0-9_.-]+") || repoId.startsWith(".")) {
+            return ResponseEntity.badRequest()
+                .body(Map.of("error", "repoId may only contain letters, digits, '_', '-', '.' (it names the checkout dir)"));
+        }
+        Path workTree = Path.of(gitWorkdir, repoId).toAbsolutePath().normalize();
+
+        IngestParams p = new IngestParams();
+        p.commit    = req.commit();
+        p.repoId    = repoId;
+        p.neo4jUri  = neo4jUri;
+        p.neo4jUser = neo4jUser;
+        p.neo4jPass = neo4jPass;
+        // p.src is filled in by the worker once the checkout is done.
+
+        GitCheckoutTask git = new GitCheckoutTask(
+            new GitSourceCheckout(cfg.url(), cfg.username(), cfg.token()),
+            workTree, req.branch().trim(), sha.isEmpty() ? null : sha);
+
+        Map<String, Object> snapshot = new LinkedHashMap<>();
+        snapshot.put("sourceType",  "git");
+        snapshot.put("gitUrl",      cfg.url());
+        snapshot.put("gitUsername", cfg.username());
+        snapshot.put("branch",      git.branch());
+        snapshot.put("sha",         git.sha() == null ? "(latest)" : git.sha());
+        snapshot.put("srcRoot",     workTree.toString());
+        snapshot.put("repoId",      repoId);
+        snapshot.put("commit",      req.commit());
+        JobState job = jobs.create(JobState.Kind.INGEST, snapshot);
+
+        pool.submit(() -> runJob(job, p, git));
+        return accepted(job);
+    }
+
+    /** What the worker needs to check out a git source before ingesting it. */
+    private record GitCheckoutTask(GitSourceCheckout checkout, Path workTree, String branch, String sha) {}
+
+    private static ResponseEntity<?> accepted(JobState job) {
         Map<String, Object> body = new LinkedHashMap<>();
         body.put("jobId", job.id);
         body.put("status", job.status().name());
@@ -136,15 +225,26 @@ public class IngestController {
     // Worker logic
     // ──────────────────────────────────────────────────────────────────────
 
-    private void runJob(JobState job, IngestParams params) {
+    private void runJob(JobState job, IngestParams params, GitCheckoutTask git) {
         TeePrintStream.bind(job);    // route this thread's System.out into the job log
         job.markRunning();
         try {
-            int exit = IngestCmd.runProgrammatically(params);
-            if (exit == 0) {
-                job.markSucceeded(Map.of("exitCode", 0));
-            } else {
-                job.markFailed("ingest exited with code " + exit);
+            if (git == null) {
+                finish(job, IngestCmd.runProgrammatically(params), Map.of("exitCode", 0));
+                return;
+            }
+            // Hold the checkout dir for checkout + ingest, so a concurrent job for the
+            // same repoId can't swap the tree out from under the extractor.
+            synchronized (checkoutLocks.computeIfAbsent(git.workTree(), k -> new Object())) {
+                GitSourceCheckout.Result co = git.checkout().checkout(git.workTree(), git.branch(), git.sha());
+                params.src = co.workTree();
+                System.out.println("[ingest] git source " + co.branch() + " @ " + co.sha() + " -> " + co.workTree());
+                Map<String, Object> result = new LinkedHashMap<>();
+                result.put("exitCode", 0);
+                result.put("branch",   co.branch());
+                result.put("sha",      co.sha());
+                result.put("srcRoot",  co.workTree().toString());
+                finish(job, IngestCmd.runProgrammatically(params), result);
             }
         } catch (Throwable t) {
             String msg = t.getClass().getSimpleName() + ": " + (t.getMessage() == null ? "" : t.getMessage());
@@ -153,6 +253,14 @@ public class IngestController {
             job.markFailed(msg);
         } finally {
             TeePrintStream.unbind();
+        }
+    }
+
+    private static void finish(JobState job, int exit, Map<String, Object> result) {
+        if (exit == 0) {
+            job.markSucceeded(result);
+        } else {
+            job.markFailed("ingest exited with code " + exit);
         }
     }
 

@@ -38,6 +38,8 @@ bin/
 logs/
 temp/
 hs_err_pid*.log
+# Web "Zoho git repository" ingest checkouts (impact.git.workdir) — full product source.
+git-sources/
 
 # ── Generated / local-only artifacts ─────────────────────────────────────────
 effective-pom

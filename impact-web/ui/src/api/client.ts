@@ -96,13 +96,38 @@ export interface JobDetail extends JobSummary {
 }
 export interface IngestStartResponse { jobId: string; status: string; createdAt: string; }
 export interface IngestRequest {
-  srcRoot: string;
+  srcRoot?: string;
   commit?: string;
   repoId?: string;
+  /** "local" (default, uses srcRoot) or "git" (server checks out branch/sha of the saved git repo). */
+  sourceType?: "local" | "git";
+  branch?: string;
+  /** Optional commit SHA; empty = branch tip. */
+  sha?: string;
 }
+/** Saved git configuration as the server reports it — the token is never returned. */
+export interface GitConfig {
+  configured: boolean;
+  defaultUrl: string;
+  url?: string;
+  username?: string;
+  savedAt?: string;
+  /** Only on a save response: branches found while verifying the credentials. */
+  branchCount?: number;
+}
+export interface GitConfigSave {
+  url: string;
+  username: string;
+  /** Empty = keep the saved token. */
+  token?: string;
+}
+export interface GitBranch { name: string; sha: string; }
+export interface GitBranches { url: string; fetchedAt: string; branches: GitBranch[]; }
 export interface AnalyzeRequest {
   repoPath: string;
   patchPath?: string;
+  /** Commit web URL (…#/commit/<sha>) or SHA — analyzed as that commit's diff against its parent. */
+  commitUrl?: string;
   base?: string;
   head?: string;
   srcRoot?: string;
@@ -131,6 +156,13 @@ export const api = {
   jobDetail: (id: string, tail = 200) => fetchJson<JobDetail>(`/api/v1/jobs/${id}?tail=${tail}`),
   startIngest: (body: IngestRequest) =>
     fetchJson<IngestStartResponse>("/api/v1/ingest", { method: "POST", body: JSON.stringify(body) }),
+  gitConfig: () => fetchJson<GitConfig>("/api/v1/git/config"),
+  /** Verifies the credentials against the repo (ls-remote) before saving; 400 with a message if they fail. */
+  saveGitConfig: (body: GitConfigSave) =>
+    fetchJson<GitConfig>("/api/v1/git/config", { method: "PUT", body: JSON.stringify(body) }),
+  clearGitConfig: () => fetchJson<GitConfig>("/api/v1/git/config", { method: "DELETE" }),
+  gitBranches: (refresh = false) =>
+    fetchJson<GitBranches>(`/api/v1/git/branches${refresh ? "?refresh=true" : ""}`),
   analyze: (body: AnalyzeRequest) =>
     fetchJson<AnalyzeStartResponse>("/api/v1/analyze", { method: "POST", body: JSON.stringify(body) }),
   /** DELETE one repo's data (file nodes, repo node, orphan commits). Shared Class/Method nodes stay. */

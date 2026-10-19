@@ -15,6 +15,7 @@ export function Layout() {
           <NavLink to="/ingest" className={navCls}>Ingest</NavLink>
           <NavLink to="/analyze" className={navCls}>Analyze</NavLink>
           <NavLink to="/jobs" className={navCls}>Jobs</NavLink>
+          <NavLink to="/settings/git" className={navCls}>Git config</NavLink>
         </nav>
         <div className="ml-auto">
           <button

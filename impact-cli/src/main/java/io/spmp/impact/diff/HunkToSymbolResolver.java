@@ -56,23 +56,43 @@ public class HunkToSymbolResolver {
             .map(p -> p.getNameAsString())
             .orElse("");
 
+        String[] lines = new String(sourceBytes, java.nio.charset.StandardCharsets.UTF_8).split("\n", -1);
+
         Set<ChangedSymbol> deduped = new LinkedHashSet<>();
         for (int[] range : hunkRanges) {
             // PRIORITY (matches the JS/C# tree-sitter resolver):
             //   (1) Any method/constructor fully INSIDE the hunk → emit every one
             //       (handles ADD-file patches AND wide MODIFY hunks spanning multiple
-            //       methods; outer class is suppressed in this branch to avoid noise).
-            //   (2) Otherwise, fall back to the SMALLEST symbol that CONTAINS the hunk
+            //       methods; outer class is suppressed in this branch to avoid noise),
+            //       plus the methods the hunk spills into at either edge.
+            //   (2) Otherwise, the SMALLEST method/constructor that CONTAINS the hunk
             //       (typical MODIFY case — small hunk inside one method body).
+            //   (3) Otherwise, every method/constructor the hunk partially overlaps — a
+            //       hunk running from the end of one method into the header of the next
+            //       (e.g. a body change + a new overload added right after it). Without
+            //       this the only container is the class, which reaches no entry point.
+            //   (4) Otherwise, the smallest containing class (field / class-level change).
             List<Node> insideMembers = findContainedMembers(cu, range[0], range[1]);
             if (!insideMembers.isEmpty()) {
-                for (Node n : insideMembers) {
+                Set<Node> emit = new LinkedHashSet<>(insideMembers);
+                emit.addAll(findPartiallyOverlappingMembers(cu, range[0], range[1], lines));
+                for (Node n : emit) {
                     ChangedSymbol cs = toChangedSymbol(filePath, pkg, n, range);
                     if (cs != null) deduped.add(cs);
                 }
                 continue;
             }
             Node smallest = findSmallestEnclosing(cu, range[0], range[1]);
+            if (smallest instanceof ClassOrInterfaceDeclaration) {
+                List<Node> overlapping = findPartiallyOverlappingMembers(cu, range[0], range[1], lines);
+                if (!overlapping.isEmpty()) {
+                    for (Node n : overlapping) {
+                        ChangedSymbol cs = toChangedSymbol(filePath, pkg, n, range);
+                        if (cs != null) deduped.add(cs);
+                    }
+                    continue;
+                }
+            }
             if (smallest != null) {
                 ChangedSymbol cs = toChangedSymbol(filePath, pkg, smallest, range);
                 if (cs != null) deduped.add(cs);
@@ -105,6 +125,36 @@ public class HunkToSymbolResolver {
             if (r.begin.line >= hunkStart && r.end.line <= hunkEnd) out.add(n);
         }
         return out;
+    }
+
+    /**
+     * Methods + constructors that overlap the hunk without lying fully inside it or fully
+     * containing it, where the overlapping lines carry real code. Lines that are only braces,
+     * parens, semicolons or blank don't count: diff output often slides an insertion so it
+     * starts with the previous method's closing {@code }}, which must not mark that method changed.
+     */
+    private List<Node> findPartiallyOverlappingMembers(CompilationUnit cu, int hunkStart, int hunkEnd,
+                                                       String[] lines) {
+        List<Node> out = new ArrayList<>();
+        for (Node n : cu.findAll(Node.class)) {
+            if (!(n instanceof MethodDeclaration || n instanceof ConstructorDeclaration)) continue;
+            Range r = n.getRange().orElse(null);
+            if (r == null) continue;
+            boolean inside   = r.begin.line >= hunkStart && r.end.line <= hunkEnd;
+            boolean contains = r.begin.line <= hunkStart && r.end.line >= hunkEnd;
+            boolean overlaps = r.begin.line <= hunkEnd && r.end.line >= hunkStart;
+            if (!overlaps || inside || contains) continue;
+            if (hasCode(lines, Math.max(r.begin.line, hunkStart), Math.min(r.end.line, hunkEnd))) out.add(n);
+        }
+        return out;
+    }
+
+    /** True if any line in [from, to] (1-based, inclusive) has more than braces/punctuation/whitespace. */
+    private static boolean hasCode(String[] lines, int from, int to) {
+        for (int i = Math.max(1, from); i <= Math.min(lines.length, to); i++) {
+            if (!lines[i - 1].replaceAll("[\\s{}();]", "").isEmpty()) return true;
+        }
+        return false;
     }
 
     private List<Node> findContainedSymbols(CompilationUnit cu, int hunkStart, int hunkEnd) {

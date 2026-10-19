@@ -6,6 +6,7 @@ import { Jobs } from "./pages/Jobs";
 import { JobDetail } from "./pages/JobDetail";
 import { AnalyzePage } from "./pages/AnalyzePage";
 import { IngestPage } from "./pages/IngestPage";
+import { GitConfigPage } from "./pages/GitConfigPage";
 import { Layout } from "./pages/Layout";
 import { getToken } from "./api/client";
 
@@ -31,6 +32,7 @@ export function App() {
         <Route path="/analyze" element={<AnalyzePage />} />
         <Route path="/jobs" element={<Jobs />} />
         <Route path="/jobs/:id" element={<JobDetail />} />
+        <Route path="/settings/git" element={<GitConfigPage />} />
       </Route>
       <Route path="*" element={<Navigate to="/" replace />} />
     </Routes>
